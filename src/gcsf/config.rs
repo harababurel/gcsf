@@ -37,6 +37,8 @@ pub struct Config {
     pub auth_port: Option<u16>,
     /// If true, mount the filesystem in read-only mode.
     pub read_only: Option<bool>,
+    /// Timeout in seconds for individual Drive HTTP requests and idle download frames.
+    pub network_timeout_seconds: Option<u64>,
 }
 
 impl Config {
@@ -175,6 +177,12 @@ impl Config {
     /// When enabled, all write operations are rejected with EROFS.
     pub fn read_only(&self) -> bool {
         self.read_only.unwrap_or(false)
+    }
+
+    /// Timeout applied to individual Drive HTTP requests and idle stream frames.
+    /// Clamped to at least 5 seconds; defaults to 60 seconds.
+    pub fn network_timeout(&self) -> Duration {
+        Duration::from_secs(self.network_timeout_seconds.unwrap_or(60).max(5))
     }
 }
 

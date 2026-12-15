@@ -415,6 +415,20 @@ mod mount_options_tests {
         let config = config_with(&[], true).fuser_config();
         assert!(config.mount_options.contains(&MountOption::RO));
     }
+
+    #[test]
+    fn network_timeout_default_and_clamp() {
+        assert_eq!(
+            Config::default().network_timeout(),
+            std::time::Duration::from_secs(60)
+        );
+
+        let clamped = Config {
+            network_timeout_seconds: Some(1),
+            ..Config::default()
+        };
+        assert_eq!(clamped.network_timeout(), std::time::Duration::from_secs(5));
+    }
 }
 
 #[cfg(test)]

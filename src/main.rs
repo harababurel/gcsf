@@ -168,6 +168,9 @@ skip_trash = false
 #   - Backup/archival scenarios
 read_only = false
 
+# Timeout in seconds for individual Drive HTTP requests and stalled download frames.
+network_timeout_seconds = 60
+
 # The Google OAuth client secret for Google Drive APIs. Create your own
 # credentials at https://console.developers.google.com and paste them here
 client_secret = """

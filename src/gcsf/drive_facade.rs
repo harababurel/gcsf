@@ -13,7 +13,9 @@ use std::cmp;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::io::{Read, Seek, SeekFrom};
-use tokio::runtime::Runtime;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 const PAGE_SIZE: i32 = 1000;
 type DriveId = String;
@@ -31,6 +33,12 @@ pub struct DriveFacade {
     /// The optional Drive client used by offline unit tests.
     #[cfg(test)]
     pub hub: Option<DriveHub>,
+
+    /// Shared Tokio runtime reused across all Drive API requests.
+    runtime: Arc<Runtime>,
+
+    /// Timeout applied to individual Drive API calls and idle download frames.
+    network_timeout: Duration,
 
     /// A buffer used for temporarily caching read blocks. Storing this inside the struct makes it possible to return a reference to the data without the danger of the data outliving the struct.
     buff: Vec<u8>,
@@ -123,6 +131,54 @@ lazy_static! {
     };
 }
 
+fn build_shared_runtime() -> Arc<Runtime> {
+    Arc::new(
+        RuntimeBuilder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("gcsf-http")
+            .enable_all()
+            .build()
+            .expect("Could not initialize Tokio runtime"),
+    )
+}
+
+/// Collects a hyper response body while enforcing an idle timeout between successive frames.
+async fn collect_body_with_idle_timeout<B>(
+    mut body: B,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, Error>
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::new();
+    loop {
+        let next = tokio::time::timeout(idle_timeout, body.frame())
+            .await
+            .map_err(|_| {
+                err_msg(format!(
+                    "Timed out after {:?} waiting for Drive response body data",
+                    idle_timeout
+                ))
+            })?;
+        match next {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    out.extend_from_slice(data);
+                }
+            }
+            Some(Err(e)) => {
+                return Err(err_msg(format!(
+                    "Error reading Drive response body: {}",
+                    e
+                )));
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
 /// Collects the `reason` fields Drive reports in an API error body. Returns an
 /// empty vector for transport-level errors, which carry no such body.
 fn error_reasons(error: &drive3::Error) -> Vec<String> {
@@ -166,12 +222,17 @@ impl DriveFacade {
 
         let ttl = config.cache_max_seconds();
         let max_count = config.cache_max_items() as usize;
+        let runtime = build_shared_runtime();
+        let network_timeout = config.network_timeout();
+        let hub = DriveFacade::create_drive(config, &runtime).unwrap();
 
         DriveFacade {
             #[cfg(not(test))]
-            hub: DriveFacade::create_drive(config).unwrap(),
+            hub,
             #[cfg(test)]
-            hub: Some(DriveFacade::create_drive(config).unwrap()),
+            hub: Some(hub),
+            runtime,
+            network_timeout,
             buff: Vec::new(),
             pending_writes: HashMap::new(),
             cache: LruCache::<String, Vec<u8>>::with_expiry_duration_and_capacity(ttl, max_count),
@@ -185,6 +246,8 @@ impl DriveFacade {
     pub(crate) fn new_for_testing() -> Self {
         Self {
             hub: None,
+            runtime: build_shared_runtime(),
+            network_timeout: Duration::from_secs(5),
             buff: Vec::new(),
             pending_writes: HashMap::new(),
             cache: LruCache::with_capacity(10),
@@ -192,6 +255,16 @@ impl DriveFacade {
             changes_token: None,
             root_id: None,
         }
+    }
+
+    fn block_on_with_timeout<F, T>(&self, label: &str, fut: F) -> Result<T, Error>
+    where
+        F: Future<Output = T>,
+    {
+        let timeout = self.network_timeout;
+        self.runtime
+            .block_on(tokio::time::timeout(timeout, fut))
+            .map_err(|_| err_msg(format!("{} timed out after {:?}", label, timeout)))
     }
 
     #[cfg(not(test))]
@@ -209,6 +282,7 @@ impl DriveFacade {
     /// Creates a Drive authenticator.
     fn create_drive_auth(
         config: &Config,
+        runtime: &Runtime,
     ) -> Result<
         oauth2::authenticator::Authenticator<
             HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
@@ -221,8 +295,7 @@ impl DriveFacade {
             .installed
             .ok_or_else(|| err_msg("ConsoleApplicationSecret.installed is None"))?;
 
-        let rt = Runtime::new().unwrap();
-        let auth = rt.block_on(
+        let auth = runtime.block_on(
             oauth2::InstalledFlowAuthenticator::builder(
                 secret,
                 // Always use HTTPPortRedirect - the OOB/Interactive flow is deprecated by Google
@@ -234,34 +307,42 @@ impl DriveFacade {
         Ok(auth)
     }
 
-    /// Creates a drive hub.
-    fn create_drive(config: &Config) -> Result<DriveHub, Error> {
-        let auth = Self::create_drive_auth(config)?;
+    /// Creates a drive hub with connect timeout and TCP keepalive enabled so stalled connections
+    /// fail promptly instead of hanging indefinitely.
+    fn create_drive(config: &Config, runtime: &Runtime) -> Result<DriveHub, Error> {
+        let auth = Self::create_drive_auth(config, runtime)?;
+
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(config.network_timeout()));
+        http.set_keepalive(Some(Duration::from_secs(30)));
+        http.set_keepalive_interval(Some(Duration::from_secs(10)));
+        http.set_keepalive_retries(Some(3));
+
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()?
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http);
 
         Ok(google_drive3::DriveHub::new(
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build(
-                    hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_native_roots()?
-                        .https_or_http()
-                        .enable_http1()
-                        .enable_http2()
-                        .build(),
-                ),
+                .build(connector),
             auth,
         ))
     }
 
     /// Will still detect a file even if it is in Trash.
     fn contains(&self, id: DriveIdRef) -> Result<bool, Error> {
-        let rt = Runtime::new().unwrap();
-        let response = rt.block_on(
+        let response = self.block_on_with_timeout(
+            "Drive files.get(contains)",
             self.hub()?
                 .files()
                 .get(id)
                 .add_scope(drive3::api::Scope::Full)
                 .doit(),
-        );
+        )?;
 
         match response {
             Ok((_, file)) => Ok(file.id == Some(id.to_string())),
@@ -276,15 +357,15 @@ impl DriveFacade {
     }
 
     fn get_file_metadata(&self, id: DriveIdRef) -> Result<drive3::api::File, Error> {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(
+        self.block_on_with_timeout(
+            "Drive files.get(metadata)",
             self.hub()?
                 .files()
                 .get(id)
                 .param("fields", "id,name,parents,mimeType,webViewLink")
                 .add_scope(drive3::api::Scope::Full)
                 .doit(),
-        )
+        )?
         .map(|(_response, file)| file)
         .map_err(|e| err_msg(format!("{:#?}", e)))
     }
@@ -329,17 +410,16 @@ impl DriveFacade {
             .and_then(|ref t| MIME_TYPES.get::<str>(t))
             .cloned();
 
-        let rt = Runtime::new().unwrap();
-
         let response = match export_type {
             Some(t) => {
-                let result = rt.block_on(
+                let result = self.block_on_with_timeout(
+                    "Drive files.export",
                     self.hub()?
                         .files()
                         .export(drive_id, t)
                         .add_scope(drive3::api::Scope::Full)
                         .doit(),
-                );
+                )?;
 
                 match result {
                     Ok(response) => {
@@ -373,8 +453,9 @@ impl DriveFacade {
                 }
             }
             None => {
-                let (response, _empty_file) = rt
-                    .block_on(
+                let (response, _empty_file) = self
+                    .block_on_with_timeout(
+                        "Drive files.get(media)",
                         self.hub()?
                             .files()
                             .get(drive_id)
@@ -382,17 +463,15 @@ impl DriveFacade {
                             .param("alt", "media")
                             .add_scope(drive3::api::Scope::Full)
                             .doit(),
-                    )
+                    )?
                     .map_err(|e| err_msg(format!("{:#?}", e)))?;
                 response
             }
         };
 
-        let content: Vec<u8> = rt
-            .block_on(async { response.into_body().collect().await })?
-            .to_bytes()
-            .to_vec();
-        Ok(content)
+        let timeout = self.network_timeout;
+        self.runtime
+            .block_on(collect_body_with_idle_timeout(response.into_body(), timeout))
     }
 
     fn apply_pending_operations(
@@ -453,9 +532,9 @@ impl DriveFacade {
     /// Returns the Drive ID of the root "My Drive" directory
     pub fn root_id(&mut self) -> Result<&String, Error> {
         if self.root_id.is_none() {
-            let rt = Runtime::new().unwrap();
-            let parent = rt
-                .block_on(
+            let parent = self
+                .block_on_with_timeout(
+                    "Drive files.list(root_id)",
                     self.hub()?
                         .files()
                         .list()
@@ -466,7 +545,7 @@ impl DriveFacade {
                         .q("'root' in parents")
                         .add_scope(drive3::api::Scope::Full)
                         .doit(),
-                )
+                )?
                 .map_err(|e| err_msg(format!("{:#?}", e)))?
                 .1
                 .files
@@ -494,15 +573,15 @@ impl DriveFacade {
 
     /// Returns the start page token for the `changes.list` API endpoint.
     fn get_start_page_token(&mut self) -> Result<String, Error> {
-        let rt = Runtime::new().unwrap();
-        let result = rt
-            .block_on(
+        let result = self
+            .block_on_with_timeout(
+                "Drive changes.getStartPageToken",
                 self.hub()?
                     .changes()
                     .get_start_page_token()
                     .add_scope(drive3::api::Scope::Full)
                     .doit(),
-            )
+            )?
             .map_err(|e| err_msg(format!("{:#?}", e)))?;
         result
             .1
@@ -526,15 +605,15 @@ impl DriveFacade {
         let mut all_changes = Vec::new();
         let mut token = self.changes_token()?.clone();
 
-        let rt = Runtime::new().unwrap();
         let fields = format!(
             "kind,newStartPageToken,changes(kind,type,time,removed,fileId,file({}))",
             LISTED_FILE_FIELDS.as_str()
         );
 
         loop {
-            let (_response, changelist) = rt
-                .block_on(
+            let (_response, changelist) = self
+                .block_on_with_timeout(
+                    "Drive changes.list",
                     self.hub()?
                         .changes()
                         .list(&token)
@@ -548,7 +627,7 @@ impl DriveFacade {
                         .page_size(PAGE_SIZE)
                         .add_scope(drive3::api::Scope::Full)
                         .doit(),
-                )
+                )?
                 .map_err(|e| err_msg(format!("{:#?}", e)))?;
 
             match changelist.changes {
@@ -581,7 +660,6 @@ impl DriveFacade {
         let mut all_files = Vec::new();
         let mut page_token: Option<String> = None;
         let mut current_page = 1;
-        let rt = Runtime::new().unwrap();
         let fields = format!("nextPageToken,files({})", LISTED_FILE_FIELDS.as_str());
         loop {
             let mut request = self
@@ -613,8 +691,8 @@ impl DriveFacade {
             }
 
             let query = query_chain.join(" and ");
-            let (_, filelist) = rt
-                .block_on(request.q(&query).doit())
+            let (_, filelist) = self
+                .block_on_with_timeout("Drive files.list", request.q(&query).doit())?
                 .map_err(|e| err_msg(format!("{:#?}", e)))?;
 
             match filelist.files {
@@ -733,9 +811,9 @@ impl DriveFacade {
     /// which includes the file id and everything in `DriveAttributes::DRIVE_FIELDS`.
     pub fn create(&mut self, drive_file: &drive3::api::File) -> Result<drive3::api::File, Error> {
         let dummy_file = DummyFile::new(&[]);
-        let rt = Runtime::new().unwrap();
-        let (_, file) = rt
-            .block_on(
+        let (_, file) = self
+            .block_on_with_timeout(
+                "Drive files.create",
                 self.hub()?
                     .files()
                     .create(drive_file.clone())
@@ -744,7 +822,7 @@ impl DriveFacade {
                     .ignore_default_visibility(true)
                     .param("fields", &CREATED_FILE_FIELDS)
                     .upload(dummy_file, "application/octet-stream".parse().unwrap()),
-            )
+            )?
             .map_err(|e| err_msg(format!("{:#?}", e)))?;
         let id = file
             .id
@@ -860,15 +938,15 @@ impl DriveFacade {
 
     /// Deletes a file permanently from Drive.
     pub fn delete_permanently(&mut self, id: DriveIdRef) -> Result<bool, Error> {
-        let rt = Runtime::new().unwrap();
-        match rt.block_on(
+        match self.block_on_with_timeout(
+            "Drive files.delete",
             self.hub()?
                 .files()
                 .delete(id)
                 .supports_team_drives(false)
                 .add_scope(drive3::api::Scope::Full)
                 .doit(),
-        ) {
+        )? {
             Ok(response) => Ok(response.status().is_success()),
             Err(delete_error) => match self.contains(id) {
                 Ok(false) => Ok(true),
@@ -900,8 +978,8 @@ impl DriveFacade {
             name: Some(new_name.to_string()),
             ..Default::default()
         };
-        let rt = Runtime::new().unwrap();
-        rt.block_on(
+        self.block_on_with_timeout(
+            "Drive files.update(move_to)",
             self.hub()?
                 .files()
                 .update(f, id)
@@ -909,7 +987,7 @@ impl DriveFacade {
                 .add_parents(parent)
                 .add_scope(drive3::api::Scope::Full)
                 .doit_without_upload(),
-        )
+        )?
         .map_err(|e| err_msg(format!("DriveFacade::move_to() {}", e)))
     }
 
@@ -920,14 +998,14 @@ impl DriveFacade {
             ..Default::default()
         };
 
-        let rt = Runtime::new().unwrap();
-        rt.block_on(
+        self.block_on_with_timeout(
+            "Drive files.update(move_to_trash)",
             self.hub()?
                 .files()
                 .update(f, &id)
                 .add_scope(drive3::api::Scope::Full)
                 .doit_without_upload(),
-        )
+        )?
         .map(|_| ())
         .map_err(|e| err_msg(format!("DriveFacade::move_to_trash() {}", e)))
     }
@@ -940,14 +1018,14 @@ impl DriveFacade {
             ..Default::default()
         };
 
-        let rt = Runtime::new().unwrap();
-        rt.block_on(
+        self.block_on_with_timeout(
+            "Drive files.update(move_to_trash_with_name)",
             self.hub()?
                 .files()
                 .update(file, id)
                 .add_scope(drive3::api::Scope::Full)
                 .doit_without_upload(),
-        )
+        )?
         .map(|_| ())
         .map_err(|error| err_msg(format!("DriveFacade::move_to_trash_with_name() {}", error)))
     }
@@ -1074,7 +1152,6 @@ impl DriveFacade {
             ..Default::default()
         };
 
-        let rt = Runtime::new().unwrap();
         let request = self
             .hub()
             .map_err(UpdateFileError::BeforeUpload)?
@@ -1083,25 +1160,28 @@ impl DriveFacade {
             .param("fields", &format!("id,{}", ContentMetadata::DRIVE_FIELDS))
             .add_scope(drive3::api::Scope::Full);
         let result = if data.is_empty() {
-            rt.block_on(request.upload(DummyFile::new(data), mime_guess.parse().unwrap()))
+            self.runtime
+                .block_on(request.upload(DummyFile::new(data), mime_guess.parse().unwrap()))
         } else {
-            rt.block_on(request.upload_resumable(DummyFile::new(data), mime_guess.parse().unwrap()))
+            self.runtime.block_on(
+                request.upload_resumable(DummyFile::new(data), mime_guess.parse().unwrap()),
+            )
         };
         result.map_err(|error| UpdateFileError::Drive(Box::new(error)))
     }
 
     /// Returns the size and capacity of the Drive account. In some cases, the limit can be absent.
     pub fn size_and_capacity(&mut self) -> Result<(u64, Option<u64>), Error> {
-        let rt = Runtime::new().unwrap();
-        let (_response, about) = rt
-            .block_on(
+        let (_response, about) = self
+            .block_on_with_timeout(
+                "Drive about.get",
                 self.hub()?
                     .about()
                     .get()
                     .param("fields", "storageQuota")
                     .add_scope(drive3::api::Scope::Full)
                     .doit(),
-            )
+            )?
             .map_err(|e| err_msg(format!("{:#?}", e)))?;
 
         let storage_quota = about
@@ -1511,5 +1591,34 @@ mod tests {
             b""
         );
         assert_eq!(DriveFacade::read_window(base, &[], 1, usize::MAX), b"bc");
+    }
+
+    #[test]
+    fn stalled_response_body_times_out_cleanly() {
+        use super::hyper::body;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use std::time::Duration;
+
+        struct StalledBody;
+
+        impl body::Body for StalledBody {
+            type Data = bytes::Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<body::Frame<Self::Data>, Self::Error>>> {
+                Poll::Pending
+            }
+        }
+
+        let facade = DriveFacade::new_for_testing();
+        let result = facade.runtime.block_on(super::collect_body_with_idle_timeout(
+            StalledBody,
+            Duration::from_millis(50),
+        ));
+        assert!(result.is_err());
     }
 }
