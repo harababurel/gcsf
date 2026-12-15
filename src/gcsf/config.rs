@@ -43,6 +43,8 @@ pub struct Config {
     pub read_chunk_size: Option<usize>,
     /// Maximum total bytes kept in the chunk read cache. Defaults to 64 MiB.
     pub read_cache_max_bytes: Option<usize>,
+    /// Number of FUSE worker threads to spawn. Defaults to 8.
+    pub fuser_threads: Option<usize>,
 }
 
 impl Config {
@@ -120,8 +122,14 @@ impl Config {
         mount_options.extend(options);
 
         let mut config = fuser::Config::default();
+        let n_threads = self.fuser_threads();
         config.mount_options = mount_options;
         config.acl = acl;
+        config.n_threads = Some(n_threads);
+        #[cfg(target_os = "linux")]
+        {
+            config.clone_fd = n_threads > 1;
+        }
         config
     }
 
@@ -203,6 +211,12 @@ impl Config {
         self.read_cache_max_bytes
             .unwrap_or(64 * 1024 * 1024)
             .max(self.read_chunk_size())
+    }
+
+    /// Number of FUSE worker threads used to serve concurrent requests.
+    /// Always at least 1; defaults to 8.
+    pub fn fuser_threads(&self) -> usize {
+        self.fuser_threads.unwrap_or(8).max(1)
     }
 }
 

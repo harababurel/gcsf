@@ -89,11 +89,18 @@ impl FileManager {
         Ok(manager)
     }
 
+    /// Returns true if at least `sync_interval` has elapsed since `last_sync`.
+    pub(crate) fn should_sync(&self) -> bool {
+        SystemTime::now()
+            .duration_since(self.last_sync)
+            .unwrap_or_default()
+            >= self.sync_interval
+    }
+
     /// Tries to retrieve recent changes from the `DriveFacade` and apply them locally in order to
     /// maintain data consistency. Fails early if not enough time has passed since the last sync.
     pub fn sync(&mut self) -> Result<(), Error> {
-        let now = SystemTime::now();
-        if now.duration_since(self.last_sync).unwrap_or_default() < self.sync_interval {
+        if !self.should_sync() {
             return Err(err_msg(
                 "Not enough time has passed since last sync. Will do nothing.",
             ));
@@ -101,6 +108,16 @@ impl FileManager {
 
         info!("Checking for changes and possibly applying them.");
         let (changes, next_changes_token) = self.df.get_all_changes()?;
+        self.apply_changes(changes, next_changes_token)
+    }
+
+    /// Applies a batch of Drive changes fetched out-of-lock to the local file tree.
+    pub(crate) fn apply_changes(
+        &mut self,
+        changes: Vec<drive3::api::Change>,
+        next_changes_token: String,
+    ) -> Result<(), Error> {
+        let now = SystemTime::now();
 
         for change in changes {
             debug!("Processing a change from {:?}", change.time);
@@ -443,8 +460,8 @@ impl FileManager {
         Some(DriveAttributes::of(drive_file, content))
     }
 
-    /// Returns the actual byte size reported by Drive for a binary file (`None` for Google Docs /
-    /// special files whose size is not known ahead of export).
+    /// Returns the actual byte size reported by Drive for a binary file (returns `None` for
+    /// Google Docs / special files whose size is not known ahead of export).
     pub(crate) fn drive_file_size(&self, id: &FileId) -> Option<u64> {
         let drive_file = self.get_file(id)?.drive_file.as_ref()?;
         drive_file.size.and_then(|s| u64::try_from(s).ok())
@@ -483,11 +500,7 @@ impl FileManager {
         let file = self
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive id of {:?}", id)))?;
-        self.df.flush(&file)?;
-        if let Some(size) = self.get_file(id).map(|f| f.attr.size) {
-            self.set_drive_file_size(id, size);
-        }
-        Ok(())
+        self.df.flush(&file)
     }
 
     /// Flushes all staged file content to Drive.
@@ -496,7 +509,11 @@ impl FileManager {
     }
 
     /// Adds a file to the local file tree. Does not communicate with Drive.
-    fn add_file_locally(&mut self, mut file: File, parent: Option<FileId>) -> Result<(), Error> {
+    pub(crate) fn add_file_locally(
+        &mut self,
+        mut file: File,
+        parent: Option<FileId>,
+    ) -> Result<(), Error> {
         let node_id = match parent {
             Some(id) => {
                 let parent_id = self.get_node_id(&id).ok_or_else(|| {
@@ -618,7 +635,7 @@ impl FileManager {
     }
 
     /// Deletes a file and its children from the local file tree. Does not communicate with Drive.
-    fn delete_locally(&mut self, id: &FileId) -> Result<(), Error> {
+    pub(crate) fn delete_locally(&mut self, id: &FileId) -> Result<(), Error> {
         let node_id = self
             .get_node_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find node_id of {:?}", id)))?;
@@ -734,13 +751,11 @@ impl FileManager {
                 .ok_or_else(|| err_msg(format!("Cannot find inode of {:?}", id)))?,
         );
 
-        // Get old parent before moving (for suffix recalculation)
-        let old_parent = self.get_parent_inode(&id);
-
-        let current_node = self
+        // Validate nodes exist before calling Drive.
+        let _ = self
             .get_node_id(&id)
             .ok_or_else(|| err_msg(format!("Cannot find node_id of {:?}", id)))?;
-        let target_node = self
+        let _ = self
             .get_node_id(&FileId::Inode(new_parent))
             .ok_or_else(|| err_msg("Target node doesn't exist"))?;
 
@@ -758,6 +773,28 @@ impl FileManager {
 
         debug!("parent_id: {}", parent_id);
         self.df.move_to(&drive_id, &parent_id, &new_name)?;
+
+        self.rename_locally(&id, new_parent, new_name)
+    }
+
+    /// Moves/renames a file locally after the corresponding Drive API call has succeeded.
+    pub(crate) fn rename_locally(
+        &mut self,
+        id: &FileId,
+        new_parent: Inode,
+        new_name: String,
+    ) -> Result<(), Error> {
+        let id = FileId::Inode(
+            self.get_inode(id)
+                .ok_or_else(|| err_msg(format!("Cannot find inode of {:?}", id)))?,
+        );
+        let old_parent = self.get_parent_inode(&id);
+        let current_node = self
+            .get_node_id(&id)
+            .ok_or_else(|| err_msg(format!("Cannot find node_id of {:?}", id)))?;
+        let target_node = self
+            .get_node_id(&FileId::Inode(new_parent))
+            .ok_or_else(|| err_msg("Target node doesn't exist"))?;
 
         self.tree.move_node(&current_node, ToParent(&target_node))?;
 
@@ -809,6 +846,27 @@ impl FileManager {
 
     /// Renames a file and moves it into the virtual Trash directory.
     pub fn rename_and_move_to_trash(&mut self, id: &FileId, new_name: String) -> Result<(), Error> {
+        let _ = self
+            .get_node_id(id)
+            .ok_or_else(|| err_msg(format!("Cannot find node_id of {:?}", id)))?;
+        let _ = self
+            .get_node_id(&FileId::Inode(TRASH_INODE))
+            .ok_or_else(|| err_msg("Cannot find node_id of Trash dir"))?;
+        let drive_id = self
+            .get_drive_id(id)
+            .ok_or_else(|| err_msg(format!("Cannot find drive_id of {:?}", id)))?;
+
+        self.df.flush(&drive_id)?;
+        self.df.move_to_trash_with_name(&drive_id, &new_name)?;
+        self.rename_and_move_to_trash_locally(&FileId::DriveId(drive_id), new_name)
+    }
+
+    /// Moves a file to the local Trash directory and updates its name after Drive succeeded.
+    pub(crate) fn rename_and_move_to_trash_locally(
+        &mut self,
+        id: &FileId,
+        new_name: String,
+    ) -> Result<(), Error> {
         let node_id = self
             .get_node_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find node_id of {:?}", id)))?;
@@ -820,8 +878,6 @@ impl FileManager {
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive_id of {:?}", id)))?;
 
-        self.df.flush(&drive_id)?;
-        self.df.move_to_trash_with_name(&drive_id, &new_name)?;
         self.tree.move_node(&node_id, ToParent(&trash_id))?;
 
         let file = self

@@ -444,6 +444,35 @@ mod mount_options_tests {
         assert_eq!(clamped.read_chunk_size(), 64 * 1024);
         assert_eq!(clamped.read_cache_max_bytes(), 64 * 1024);
     }
+
+    #[test]
+    fn fuser_config_enables_multithreading_by_default() {
+        let fuser_cfg = Config::default().fuser_config();
+        assert_eq!(fuser_cfg.n_threads, Some(8));
+        #[cfg(target_os = "linux")]
+        assert!(fuser_cfg.clone_fd);
+    }
+
+    #[test]
+    fn fuser_threads_can_be_configured_and_clamped() {
+        let single = Config {
+            fuser_threads: Some(0),
+            ..Config::default()
+        }
+        .fuser_config();
+        assert_eq!(single.n_threads, Some(1));
+        #[cfg(target_os = "linux")]
+        assert!(!single.clone_fd);
+
+        let custom = Config {
+            fuser_threads: Some(16),
+            ..Config::default()
+        }
+        .fuser_config();
+        assert_eq!(custom.n_threads, Some(16));
+        #[cfg(target_os = "linux")]
+        assert!(custom.clone_fd);
+    }
 }
 
 #[cfg(test)]

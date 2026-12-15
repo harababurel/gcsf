@@ -177,6 +177,9 @@ read_chunk_size = 4194304
 # Maximum total bytes kept in the chunk read cache (default: 64 MiB).
 read_cache_max_bytes = 67108864
 
+# Number of FUSE worker threads serving concurrent requests (default: 8).
+fuser_threads = 8
+
 # The Google OAuth client secret for Google Drive APIs. Create your own
 # credentials at https://console.developers.google.com and paste them here
 client_secret = """
