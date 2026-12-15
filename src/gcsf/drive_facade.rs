@@ -3,8 +3,8 @@ use drive3::hyper;
 use drive3::hyper_rustls;
 use drive3::yup_oauth2 as oauth2;
 use google_drive3::hyper_rustls::HttpsConnector;
-use http_body_util::BodyExt;
-use hyper::Response;
+use http_body_util::{BodyExt, Empty};
+use hyper::{Request, Response, StatusCode, header};
 
 use failure::{Error, err_msg};
 use lru_time_cache::LruCache;
@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 const PAGE_SIZE: i32 = 1000;
+const DEFAULT_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 type DriveId = String;
 type DriveIdRef<'a> = &'a str;
 
@@ -40,14 +41,33 @@ pub struct DriveFacade {
     /// Timeout applied to individual Drive API calls and idle download frames.
     network_timeout: Duration,
 
+    /// Size in bytes of each HTTP Range chunk fetched for regular binary files.
+    read_chunk_size: usize,
+
+    /// Maximum total bytes kept in the chunk cache (also caps post-flush full caching).
+    read_cache_max_bytes: usize,
+
+    #[cfg(test)]
+    range_base_url: Option<String>,
+
     /// A buffer used for temporarily caching read blocks. Storing this inside the struct makes it possible to return a reference to the data without the danger of the data outliving the struct.
     buff: Vec<u8>,
 
     /// Maps Drive IDs to a list of pending write operations that must be applied on them.
     pending_writes: HashMap<DriveId, Vec<PendingOperation>>,
 
-    /// The LRU cache used for storing the file contents for any given Drive ID.
+    /// Whole-file LRU cache used for Google Docs exports, unexportable placeholders, and small
+    /// files cached on flush or in tests.
     cache: LruCache<DriveId, Vec<u8>>,
+
+    /// Fixed-size chunk LRU cache keyed by `(drive_id, chunk_index)` for HTTP Range reads.
+    chunk_cache: LruCache<(DriveId, u64), Arc<Vec<u8>>>,
+
+    /// Tracks which chunk indices are currently cached per file so invalidation is fast.
+    cached_chunk_indices: HashMap<DriveId, HashSet<u64>>,
+
+    /// Monotonic version per Drive ID, incremented whenever cached content is invalidated.
+    file_generations: HashMap<DriveId, u64>,
 
     /// Content metadata Drive reported for content this instance uploaded (on create or flush).
     /// It supersedes the content metadata in the file's listed metadata until the next change
@@ -192,7 +212,7 @@ fn error_messages(error: &drive3::Error) -> Vec<String> {
 
 fn is_not_found(error: &drive3::Error) -> bool {
     match error {
-        drive3::Error::Failure(response) => response.status() == hyper::StatusCode::NOT_FOUND,
+        drive3::Error::Failure(response) => response.status() == StatusCode::NOT_FOUND,
         drive3::Error::BadRequest(body) => body["error"]["code"].as_u64() == Some(404),
         _ => false,
     }
@@ -222,6 +242,9 @@ impl DriveFacade {
 
         let ttl = config.cache_max_seconds();
         let max_count = config.cache_max_items() as usize;
+        let read_chunk_size = config.read_chunk_size();
+        let read_cache_max_bytes = config.read_cache_max_bytes();
+        let max_chunks = (read_cache_max_bytes / read_chunk_size).max(1);
         let runtime = build_shared_runtime();
         let network_timeout = config.network_timeout();
         let hub = DriveFacade::create_drive(config, &runtime).unwrap();
@@ -233,9 +256,19 @@ impl DriveFacade {
             hub: Some(hub),
             runtime,
             network_timeout,
+            read_chunk_size,
+            read_cache_max_bytes,
+            #[cfg(test)]
+            range_base_url: None,
             buff: Vec::new(),
             pending_writes: HashMap::new(),
             cache: LruCache::<String, Vec<u8>>::with_expiry_duration_and_capacity(ttl, max_count),
+            chunk_cache: LruCache::<(DriveId, u64), Arc<Vec<u8>>>::with_expiry_duration_and_capacity(
+                ttl,
+                max_chunks,
+            ),
+            cached_chunk_indices: HashMap::new(),
+            file_generations: HashMap::new(),
             uploaded_content: HashMap::new(),
             root_id: None,
             changes_token: None,
@@ -244,17 +277,208 @@ impl DriveFacade {
 
     #[cfg(test)]
     pub(crate) fn new_for_testing() -> Self {
+        Self::new_for_testing_with_chunk_size(4 * 1024 * 1024, 64 * 1024 * 1024)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_testing_with_chunk_size(
+        read_chunk_size: usize,
+        read_cache_max_bytes: usize,
+    ) -> Self {
+        let max_chunks = (read_cache_max_bytes / read_chunk_size.max(1)).max(1);
         Self {
             hub: None,
             runtime: build_shared_runtime(),
             network_timeout: Duration::from_secs(5),
+            read_chunk_size,
+            read_cache_max_bytes,
+            range_base_url: None,
             buff: Vec::new(),
             pending_writes: HashMap::new(),
             cache: LruCache::with_capacity(10),
+            chunk_cache: LruCache::with_capacity(max_chunks),
+            cached_chunk_indices: HashMap::new(),
+            file_generations: HashMap::new(),
             uploaded_content: HashMap::new(),
             changes_token: None,
             root_id: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_testing_with_local_server(
+        base_url: String,
+        read_chunk_size: usize,
+        read_cache_max_bytes: usize,
+        network_timeout: Duration,
+    ) -> Self {
+        let runtime = build_shared_runtime();
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(network_timeout));
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .unwrap()
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http);
+        let client_http =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(connector);
+        let hub = google_drive3::DriveHub::new(client_http, drive3::common::NoToken);
+        let max_chunks = (read_cache_max_bytes / read_chunk_size.max(1)).max(1);
+
+        Self {
+            hub: Some(hub),
+            runtime,
+            network_timeout,
+            read_chunk_size,
+            read_cache_max_bytes,
+            range_base_url: Some(base_url),
+            buff: Vec::new(),
+            pending_writes: HashMap::new(),
+            cache: LruCache::with_capacity(10),
+            chunk_cache: LruCache::with_capacity(max_chunks),
+            cached_chunk_indices: HashMap::new(),
+            file_generations: HashMap::new(),
+            uploaded_content: HashMap::new(),
+            changes_token: None,
+            root_id: None,
+        }
+    }
+
+    fn range_base_url(&self) -> &str {
+        #[cfg(test)]
+        if let Some(ref base) = self.range_base_url {
+            return base.as_str();
+        }
+        DEFAULT_DRIVE_API_BASE
+    }
+
+    fn is_special_drive_mime(mime_type: Option<&str>) -> bool {
+        mime_type.is_some_and(|mime| {
+            MIME_TYPES.contains_key(mime) || UNEXPORTABLE_MIME_TYPES.contains(mime)
+        })
+    }
+
+    /// Invalidates all cached whole-file and chunk entries for `drive_id` and bumps its generation.
+    pub(crate) fn invalidate_file_cache(&mut self, drive_id: DriveIdRef) {
+        self.cache.remove(drive_id);
+        if let Some(indices) = self.cached_chunk_indices.remove(drive_id) {
+            for idx in indices {
+                self.chunk_cache.remove(&(drive_id.to_string(), idx));
+            }
+        }
+        let generation = self
+            .file_generations
+            .entry(drive_id.to_string())
+            .or_insert(0);
+        *generation = generation.wrapping_add(1);
+    }
+
+    fn file_generation(&self, drive_id: DriveIdRef) -> u64 {
+        self.file_generations.get(drive_id).copied().unwrap_or(0)
+    }
+
+    fn insert_chunk_if_current(
+        &mut self,
+        drive_id: DriveIdRef,
+        chunk_idx: u64,
+        generation: u64,
+        data: Vec<u8>,
+    ) {
+        if self.file_generation(drive_id) != generation {
+            return;
+        }
+        self.chunk_cache
+            .insert((drive_id.to_string(), chunk_idx), Arc::new(data));
+        self.cached_chunk_indices
+            .entry(drive_id.to_string())
+            .or_default()
+            .insert(chunk_idx);
+    }
+
+    /// Downloads an inclusive byte range `[start, end_inclusive]` of a regular Drive file via
+    /// an HTTP `Range` request, avoiding downloading the entire file.
+    fn download_range(
+        &self,
+        drive_id: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Vec<u8>, Error> {
+        if end_inclusive < start {
+            return Ok(Vec::new());
+        }
+
+        let hub = self.hub()?;
+        let url = format!(
+            "{}/files/{}?alt=media",
+            self.range_base_url().trim_end_matches('/'),
+            urlencoding::encode(drive_id)
+        );
+        let range_header = format!("bytes={}-{}", start, end_inclusive);
+        let timeout = self.network_timeout;
+
+        self.runtime.block_on(async move {
+            let token = tokio::time::timeout(
+                timeout,
+                hub.auth.get_token(&[drive3::api::Scope::Full.as_ref()]),
+            )
+            .await
+            .map_err(|_| err_msg(format!("OAuth token fetch timed out after {:?}", timeout)))?
+            .map_err(|e| err_msg(format!("Could not obtain OAuth token: {}", e)))?;
+
+            let mut req_builder = Request::builder()
+                .method("GET")
+                .uri(&url)
+                .header(header::RANGE, &range_header)
+                .header(header::USER_AGENT, "gcsf");
+
+            if let Some(token) = token {
+                req_builder = req_builder.header(header::AUTHORIZATION, format!("Bearer {}", token));
+            }
+
+            let empty_body = Empty::<bytes::Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed();
+            let req = req_builder
+                .body(empty_body)
+                .map_err(|e| err_msg(format!("Could not build range request: {}", e)))?;
+
+            let response = tokio::time::timeout(timeout, hub.client.request(req))
+                .await
+                .map_err(|_| {
+                    err_msg(format!(
+                        "Drive range request ({}) timed out after {:?}",
+                        range_header, timeout
+                    ))
+                })?
+                .map_err(|e| err_msg(format!("Drive range request failed: {}", e)))?;
+
+            let status = response.status();
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                return Ok(Vec::new());
+            }
+
+            let body = collect_body_with_idle_timeout(response.into_body(), timeout).await?;
+
+            if status == StatusCode::PARTIAL_CONTENT {
+                Ok(body)
+            } else if status == StatusCode::OK {
+                let start_idx = usize::try_from(start).unwrap_or(usize::MAX);
+                let end_excl =
+                    usize::try_from(end_inclusive.saturating_add(1)).unwrap_or(usize::MAX);
+                let clamped_start = cmp::min(start_idx, body.len());
+                let clamped_end = cmp::min(end_excl, body.len());
+                Ok(body[clamped_start..clamped_end].to_vec())
+            } else {
+                let preview = String::from_utf8_lossy(&body[..body.len().min(256)]);
+                Err(err_msg(format!(
+                    "Drive range request ({}) failed with HTTP {}: {}",
+                    range_header, status, preview
+                )))
+            }
+        })
     }
 
     fn block_on_with_timeout<F, T>(&self, label: &str, fut: F) -> Result<T, Error>
@@ -718,11 +942,6 @@ impl DriveFacade {
 
     /// Reads the contents of a Drive file starting at a certain offset.
     /// Prefers reading from cache if possible, otherwise fetches the content from Drive.
-    ///
-    /// The cache always holds the content as it is on Drive; pending operations are overlaid on
-    /// the requested window only. A read therefore costs O(`size` + pending operations) rather
-    /// than O(file size), which matters because the kernel splits sequential reads of a large
-    /// file into many small requests.
     pub fn read(
         &mut self,
         drive_id: DriveIdRef,
@@ -730,15 +949,122 @@ impl DriveFacade {
         offset: usize,
         size: usize,
     ) -> Option<&[u8]> {
-        if self.cache.get(drive_id).is_none() {
-            match self.get_file_content(drive_id, mime_type) {
-                Ok(data) => {
-                    self.cache.insert(drive_id.to_string(), data);
+        self.read_with_size(drive_id, mime_type, None, offset, size)
+    }
+
+    /// Reads bytes `[offset, offset + size)` of a Drive file, using HTTP Range chunk downloads
+    /// whenever `remote_size` is known and the file is a regular binary file.
+    pub fn read_with_size(
+        &mut self,
+        drive_id: DriveIdRef,
+        mime_type: Option<String>,
+        remote_size: Option<u64>,
+        offset: usize,
+        size: usize,
+    ) -> Option<&[u8]> {
+        if let Some(base) = self.cache.get(drive_id) {
+            let operations = self
+                .pending_writes
+                .get(drive_id)
+                .map_or(&[][..], Vec::as_slice);
+            self.buff = Self::read_window(base, operations, offset, size);
+            return Some(&self.buff);
+        }
+
+        // Regular binary files with a known Drive size use chunked HTTP Range requests so
+        // partial reads (e.g. archive listings, media seeking) do not download the entire file.
+        if !Self::is_special_drive_mime(mime_type.as_deref())
+            && let Some(remote_size_u64) = remote_size
+            && let Ok(base_total_len) = usize::try_from(remote_size_u64)
+        {
+            let (start, _end, base_end) = {
+                let operations = self
+                    .pending_writes
+                    .get(drive_id)
+                    .map_or(&[][..], Vec::as_slice);
+                Self::window_bounds(base_total_len, operations, offset, size)
+            };
+
+            if start >= base_end {
+                let operations = self
+                    .pending_writes
+                    .get(drive_id)
+                    .map_or(&[][..], Vec::as_slice);
+                self.buff = Self::read_window_from_slice(
+                    start,
+                    &[],
+                    base_total_len,
+                    operations,
+                    offset,
+                    size,
+                );
+                return Some(&self.buff);
+            }
+
+            let chunk_size = self.read_chunk_size as u64;
+            let first_chunk = (start as u64) / chunk_size;
+            let last_chunk = ((base_end - 1) as u64) / chunk_size;
+            let generation = self.file_generation(drive_id);
+
+            for chunk_idx in first_chunk..=last_chunk {
+                if self
+                    .chunk_cache
+                    .peek(&(drive_id.to_string(), chunk_idx))
+                    .is_none()
+                {
+                    let chunk_start = chunk_idx * chunk_size;
+                    let chunk_end_incl =
+                        cmp::min(chunk_start + chunk_size - 1, remote_size_u64 - 1);
+                    match self.download_range(drive_id, chunk_start, chunk_end_incl) {
+                        Ok(chunk_data) => {
+                            self.insert_chunk_if_current(
+                                drive_id,
+                                chunk_idx,
+                                generation,
+                                chunk_data,
+                            );
+                        }
+                        Err(e) => {
+                            error!("Got range download error: {:?}", e);
+                            return None;
+                        }
+                    }
                 }
-                Err(e) => {
-                    error!("Got error: {:?}", e);
-                    return None;
+            }
+
+            let mut base_slice = Vec::with_capacity(base_end - start);
+            for chunk_idx in first_chunk..=last_chunk {
+                let chunk_start = (chunk_idx * chunk_size) as usize;
+                let chunk = self.chunk_cache.get(&(drive_id.to_string(), chunk_idx))?;
+                let copy_from = start.saturating_sub(chunk_start);
+                let copy_to = cmp::min(base_end - chunk_start, chunk.len());
+                if copy_from < copy_to {
+                    base_slice.extend_from_slice(&chunk[copy_from..copy_to]);
                 }
+            }
+
+            let operations = self
+                .pending_writes
+                .get(drive_id)
+                .map_or(&[][..], Vec::as_slice);
+            self.buff = Self::read_window_from_slice(
+                start,
+                &base_slice,
+                base_total_len,
+                operations,
+                offset,
+                size,
+            );
+            return Some(&self.buff);
+        }
+
+        match self.get_file_content(drive_id, mime_type) {
+            Ok(data) => {
+                self.cache.insert(drive_id.to_string(), data);
+            }
+            Err(e) => {
+                error!("Got error: {:?}", e);
+                return None;
             }
         }
 
@@ -751,6 +1077,32 @@ impl DriveFacade {
         Some(&self.buff)
     }
 
+    fn window_bounds(
+        base_total_len: usize,
+        operations: &[PendingOperation],
+        offset: usize,
+        size: usize,
+    ) -> (usize, usize, usize) {
+        let final_len = operations
+            .iter()
+            .fold(base_total_len, |len, operation| match operation {
+                PendingOperation::Write { offset, data } => {
+                    cmp::max(len, offset.saturating_add(data.len()))
+                }
+                PendingOperation::Truncate { size } => *size,
+            });
+        let surviving_base_len = operations
+            .iter()
+            .fold(base_total_len, |len, operation| match operation {
+                PendingOperation::Truncate { size } => cmp::min(len, *size),
+                PendingOperation::Write { .. } => len,
+            });
+        let start = cmp::min(final_len, offset);
+        let end = cmp::min(final_len, offset.saturating_add(size));
+        let base_end = cmp::min(surviving_base_len, end);
+        (start, end, base_end)
+    }
+
     /// Returns bytes `[offset, offset + size)` of the content obtained by applying `operations` to
     /// `base`, clamped to the resulting length. Only the requested window is materialized, so the
     /// cost does not depend on the size of `base`.
@@ -760,23 +1112,38 @@ impl DriveFacade {
         offset: usize,
         size: usize,
     ) -> Vec<u8> {
-        let final_len = operations
-            .iter()
-            .fold(base.len(), |len, operation| match operation {
-                PendingOperation::Write { offset, data } => {
-                    cmp::max(len, offset.saturating_add(data.len()))
-                }
-                PendingOperation::Truncate { size } => *size,
-            });
-        let start = cmp::min(final_len, offset);
-        let end = cmp::min(final_len, offset.saturating_add(size));
+        let (start, _end, base_end) = Self::window_bounds(base.len(), operations, offset, size);
+        let slice = if start < base_end {
+            &base[start..base_end]
+        } else {
+            &[]
+        };
+        Self::read_window_from_slice(start, slice, base.len(), operations, offset, size)
+    }
 
-        // Bytes past the end of the base content start out as zeros, which is what growing the
-        // file (sparse writes or extending truncates) fills them with.
+    /// Like `read_window`, except `base_slice` only needs to cover `[base_offset, base_end)` of a
+    /// remote file of length `base_total_len`.
+    fn read_window_from_slice(
+        base_offset: usize,
+        base_slice: &[u8],
+        base_total_len: usize,
+        operations: &[PendingOperation],
+        offset: usize,
+        size: usize,
+    ) -> Vec<u8> {
+        let (start, end, base_end) = Self::window_bounds(base_total_len, operations, offset, size);
+
+        // Bytes past the end of the surviving base content start out as zeros, which is what
+        // growing the file (sparse writes or extending truncates) fills them with.
         let mut window = vec![0; end - start];
-        let base_end = cmp::min(base.len(), end);
         if start < base_end {
-            window[..base_end - start].copy_from_slice(&base[start..base_end]);
+            let slice_end = base_offset.saturating_add(base_slice.len());
+            let from = cmp::max(start, base_offset);
+            let to = cmp::min(base_end, slice_end);
+            if from < to {
+                window[from - start..to - start]
+                    .copy_from_slice(&base_slice[from - base_offset..to - base_offset]);
+            }
         }
 
         for operation in operations {
@@ -1047,19 +1414,26 @@ impl DriveFacade {
             });
         }
 
-        // Pending writes are patches applied on top of the current content, so a
-        // failure to fetch it must abort the flush. Defaulting to an empty buffer
-        // here would upload the patches alone, discarding everything else the file
-        // holds on Drive. The pending writes are left in place for a later retry.
-        let file_data = self
-            .get_file_content(id, None)
-            .map_err(|error| FlushFailure {
-                error: err_msg(format!(
-                    "flush({}): refusing to overwrite, could not fetch current content: {}",
-                    id, error
-                )),
-                outcome_indeterminate: false,
-            })?;
+        let skip_base_download = self
+            .pending_writes
+            .get(id)
+            .is_some_and(|ops| matches!(ops.first(), Some(PendingOperation::Truncate { size: 0 })));
+        let file_data = if skip_base_download {
+            Vec::new()
+        } else {
+            // Pending writes are patches applied on top of the current content, so a
+            // failure to fetch it must abort the flush. Defaulting to an empty buffer
+            // here would upload the patches alone, discarding everything else the file
+            // holds on Drive. The pending writes are left in place for a later retry.
+            self.get_file_content(id, None)
+                .map_err(|error| FlushFailure {
+                    error: err_msg(format!(
+                        "flush({}): refusing to overwrite, could not fetch current content: {}",
+                        id, error
+                    )),
+                    outcome_indeterminate: false,
+                })?
+        };
         let file_data = self
             .data_with_pending_operations(id, file_data)
             .map_err(|error| FlushFailure {
@@ -1079,7 +1453,10 @@ impl DriveFacade {
                 },
             })?;
         self.pending_writes.remove(id);
-        self.cache.insert(id.to_string(), file_data);
+        self.invalidate_file_cache(id);
+        if file_data.len() <= self.read_cache_max_bytes {
+            self.cache.insert(id.to_string(), file_data);
+        }
         self.uploaded_content
             .insert(id.to_string(), ContentMetadata::of(&uploaded));
 
@@ -1124,7 +1501,7 @@ impl DriveFacade {
     /// Discards cached and staged content after a file has been permanently deleted.
     pub fn discard_file_state(&mut self, id: DriveIdRef) {
         self.pending_writes.remove(id);
-        self.cache.remove(id);
+        self.invalidate_file_cache(id);
         self.uploaded_content.remove(id);
     }
 
@@ -1620,5 +1997,152 @@ mod tests {
             Duration::from_millis(50),
         ));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn chunked_range_reads_fetch_only_requested_chunks_and_cache_them() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::thread;
+        use std::time::Duration;
+
+        let total_size = 64usize;
+        let full_content: Vec<u8> = (0..total_size).map(|i| b'a' + (i % 26) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_served = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::new(AtomicUsize::new(0));
+
+        let server_content = full_content.clone();
+        let server_bytes = Arc::clone(&bytes_served);
+        let server_reqs = Arc::clone(&request_count);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let range_line = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .expect("Range header missing");
+                let range_spec = range_line.split("bytes=").nth(1).unwrap().trim();
+                let mut parts = range_spec.split('-');
+                let start: usize = parts.next().unwrap().parse().unwrap();
+                let end_incl: usize = parts.next().unwrap().parse().unwrap();
+                let slice = &server_content[start..=end_incl.min(server_content.len() - 1)];
+
+                server_reqs.fetch_add(1, Ordering::SeqCst);
+                server_bytes.fetch_add(slice.len(), Ordering::SeqCst);
+
+                let resp_head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    start,
+                    start + slice.len() - 1,
+                    server_content.len()
+                );
+                stream.write_all(resp_head.as_bytes()).unwrap();
+                stream.write_all(slice).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut facade = DriveFacade::new_for_testing_with_local_server(
+            format!("http://{}", addr),
+            16,
+            64,
+            Duration::from_secs(5),
+        );
+
+        let tail = facade
+            .read_with_size("big-zip", Some("application/zip".to_string()), Some(64), 56, 8)
+            .unwrap()
+            .to_vec();
+        assert_eq!(tail, &full_content[56..64]);
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        assert_eq!(bytes_served.load(Ordering::SeqCst), 16);
+
+        // Second read inside the same cached chunk requires no network request.
+        let tail2 = facade
+            .read_with_size("big-zip", Some("application/zip".to_string()), Some(64), 48, 8)
+            .unwrap()
+            .to_vec();
+        assert_eq!(tail2, &full_content[48..56]);
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+        // Reading across chunk boundary [12..24) fetches chunks 0 and 1; chunk 2 is never fetched.
+        let cross = facade
+            .read_with_size("big-zip", Some("application/zip".to_string()), Some(64), 12, 12)
+            .unwrap()
+            .to_vec();
+        assert_eq!(cross, &full_content[12..24]);
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+        assert_eq!(bytes_served.load(Ordering::SeqCst), 48);
+
+        // Pending writes overlay cleanly on top of cached chunks.
+        facade.write("big-zip".to_string(), 14, b"ZZZZ").unwrap();
+        let overlaid = facade
+            .read_with_size("big-zip", Some("application/zip".to_string()), Some(64), 12, 10)
+            .unwrap()
+            .to_vec();
+        let mut expected = full_content[12..22].to_vec();
+        expected[2..6].copy_from_slice(b"ZZZZ");
+        assert_eq!(overlaid, expected);
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn empty_or_eof_reads_skip_network() {
+        let mut facade = DriveFacade::new_for_testing_with_chunk_size(16, 64);
+        assert_eq!(
+            facade.read_with_size("empty", None, Some(0), 0, 10),
+            Some(&b""[..])
+        );
+        assert_eq!(
+            facade.read_with_size("file", None, Some(100), 100, 10),
+            Some(&b""[..])
+        );
+    }
+
+    #[test]
+    fn stale_generation_chunk_is_not_inserted_into_cache() {
+        let mut facade = DriveFacade::new_for_testing_with_chunk_size(16, 64);
+        let gen0 = facade.file_generation("file");
+        facade.invalidate_file_cache("file");
+        facade.insert_chunk_if_current("file", 0, gen0, b"stale-data".to_vec());
+        assert!(facade.chunk_cache.peek(&("file".to_string(), 0)).is_none());
+    }
+
+    #[test]
+    fn stalled_range_download_times_out_cleanly() {
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let facade = DriveFacade::new_for_testing_with_local_server(
+            format!("http://{}", addr),
+            16,
+            64,
+            Duration::from_millis(150),
+        );
+        assert!(facade.download_range("stalled", 0, 15).is_err());
     }
 }

@@ -443,6 +443,24 @@ impl FileManager {
         Some(DriveAttributes::of(drive_file, content))
     }
 
+    /// Returns the actual byte size reported by Drive for a binary file (`None` for Google Docs /
+    /// special files whose size is not known ahead of export).
+    pub(crate) fn drive_file_size(&self, id: &FileId) -> Option<u64> {
+        let drive_file = self.get_file(id)?.drive_file.as_ref()?;
+        drive_file.size.and_then(|s| u64::try_from(s).ok())
+    }
+
+    /// Updates the recorded remote Drive byte size for a file after a successful upload.
+    pub(crate) fn set_drive_file_size(&mut self, id: &FileId, size: u64) {
+        if let Some(drive_file) = self
+            .get_mut_file(id)
+            .and_then(|file| file.drive_file.as_mut())
+            && let Ok(size_i64) = i64::try_from(size)
+        {
+            drive_file.size = Some(size_i64);
+        }
+    }
+
     /// Change entries carry a file's current metadata, which is at least as recent as anything this
     /// instance uploaded before the changes were listed. The listed content metadata therefore
     /// replaces what was recorded from uploads. Both are updated together so that a sync aborted
@@ -456,6 +474,7 @@ impl FileManager {
         }
         if let FileId::DriveId(drive_id) = id {
             self.df.forget_uploaded_content(drive_id);
+            self.df.invalidate_file_cache(drive_id);
         }
     }
 
@@ -464,7 +483,11 @@ impl FileManager {
         let file = self
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive id of {:?}", id)))?;
-        self.df.flush(&file)
+        self.df.flush(&file)?;
+        if let Some(size) = self.get_file(id).map(|f| f.attr.size) {
+            self.set_drive_file_size(id, size);
+        }
+        Ok(())
     }
 
     /// Flushes all staged file content to Drive.

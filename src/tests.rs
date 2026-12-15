@@ -429,6 +429,21 @@ mod mount_options_tests {
         };
         assert_eq!(clamped.network_timeout(), std::time::Duration::from_secs(5));
     }
+
+    #[test]
+    fn range_cache_defaults_and_clamps() {
+        let defaults = Config::default();
+        assert_eq!(defaults.read_chunk_size(), 4 * 1024 * 1024);
+        assert_eq!(defaults.read_cache_max_bytes(), 64 * 1024 * 1024);
+
+        let clamped = Config {
+            read_chunk_size: Some(1024),
+            read_cache_max_bytes: Some(1024),
+            ..Config::default()
+        };
+        assert_eq!(clamped.read_chunk_size(), 64 * 1024);
+        assert_eq!(clamped.read_cache_max_bytes(), 64 * 1024);
+    }
 }
 
 #[cfg(test)]

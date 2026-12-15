@@ -39,6 +39,10 @@ pub struct Config {
     pub read_only: Option<bool>,
     /// Timeout in seconds for individual Drive HTTP requests and idle download frames.
     pub network_timeout_seconds: Option<u64>,
+    /// Size in bytes of each HTTP Range chunk downloaded for regular files. Defaults to 4 MiB.
+    pub read_chunk_size: Option<usize>,
+    /// Maximum total bytes kept in the chunk read cache. Defaults to 64 MiB.
+    pub read_cache_max_bytes: Option<usize>,
 }
 
 impl Config {
@@ -183,6 +187,22 @@ impl Config {
     /// Clamped to at least 5 seconds; defaults to 60 seconds.
     pub fn network_timeout(&self) -> Duration {
         Duration::from_secs(self.network_timeout_seconds.unwrap_or(60).max(5))
+    }
+
+    /// Size in bytes of each HTTP Range chunk fetched when reading regular files.
+    /// Clamped to at least 64 KiB; defaults to 4 MiB.
+    pub fn read_chunk_size(&self) -> usize {
+        self.read_chunk_size
+            .unwrap_or(4 * 1024 * 1024)
+            .max(64 * 1024)
+    }
+
+    /// Maximum total bytes retained across cached read chunks.
+    /// Defaults to 64 MiB and is at least one chunk.
+    pub fn read_cache_max_bytes(&self) -> usize {
+        self.read_cache_max_bytes
+            .unwrap_or(64 * 1024 * 1024)
+            .max(self.read_chunk_size())
     }
 }
 
