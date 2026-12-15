@@ -37,6 +37,14 @@ pub struct Config {
     pub auth_port: Option<u16>,
     /// If true, mount the filesystem in read-only mode.
     pub read_only: Option<bool>,
+    /// Timeout in seconds for individual Drive HTTP requests and idle download frames.
+    pub network_timeout_seconds: Option<u64>,
+    /// Size in bytes of each HTTP Range chunk downloaded for regular files. Defaults to 4 MiB.
+    pub read_chunk_size: Option<usize>,
+    /// Maximum total bytes kept in the chunk read cache. Defaults to 64 MiB.
+    pub read_cache_max_bytes: Option<usize>,
+    /// Number of FUSE worker threads to spawn. Defaults to 8.
+    pub fuser_threads: Option<usize>,
 }
 
 impl Config {
@@ -114,8 +122,14 @@ impl Config {
         mount_options.extend(options);
 
         let mut config = fuser::Config::default();
+        let n_threads = self.fuser_threads();
         config.mount_options = mount_options;
         config.acl = acl;
+        config.n_threads = Some(n_threads);
+        #[cfg(target_os = "linux")]
+        {
+            config.clone_fd = n_threads > 1;
+        }
         config
     }
 
@@ -175,6 +189,34 @@ impl Config {
     /// When enabled, all write operations are rejected with EROFS.
     pub fn read_only(&self) -> bool {
         self.read_only.unwrap_or(false)
+    }
+
+    /// Timeout applied to individual Drive HTTP requests and idle stream frames.
+    /// Clamped to at least 5 seconds; defaults to 60 seconds.
+    pub fn network_timeout(&self) -> Duration {
+        Duration::from_secs(self.network_timeout_seconds.unwrap_or(60).max(5))
+    }
+
+    /// Size in bytes of each HTTP Range chunk fetched when reading regular files.
+    /// Clamped to at least 64 KiB; defaults to 4 MiB.
+    pub fn read_chunk_size(&self) -> usize {
+        self.read_chunk_size
+            .unwrap_or(4 * 1024 * 1024)
+            .max(64 * 1024)
+    }
+
+    /// Maximum total bytes retained across cached read chunks.
+    /// Defaults to 64 MiB and is at least one chunk.
+    pub fn read_cache_max_bytes(&self) -> usize {
+        self.read_cache_max_bytes
+            .unwrap_or(64 * 1024 * 1024)
+            .max(self.read_chunk_size())
+    }
+
+    /// Number of FUSE worker threads used to serve concurrent requests.
+    /// Always at least 1; defaults to 8.
+    pub fn fuser_threads(&self) -> usize {
+        self.fuser_threads.unwrap_or(8).max(1)
     }
 }
 

@@ -415,6 +415,64 @@ mod mount_options_tests {
         let config = config_with(&[], true).fuser_config();
         assert!(config.mount_options.contains(&MountOption::RO));
     }
+
+    #[test]
+    fn network_timeout_default_and_clamp() {
+        assert_eq!(
+            Config::default().network_timeout(),
+            std::time::Duration::from_secs(60)
+        );
+
+        let clamped = Config {
+            network_timeout_seconds: Some(1),
+            ..Config::default()
+        };
+        assert_eq!(clamped.network_timeout(), std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn range_cache_defaults_and_clamps() {
+        let defaults = Config::default();
+        assert_eq!(defaults.read_chunk_size(), 4 * 1024 * 1024);
+        assert_eq!(defaults.read_cache_max_bytes(), 64 * 1024 * 1024);
+
+        let clamped = Config {
+            read_chunk_size: Some(1024),
+            read_cache_max_bytes: Some(1024),
+            ..Config::default()
+        };
+        assert_eq!(clamped.read_chunk_size(), 64 * 1024);
+        assert_eq!(clamped.read_cache_max_bytes(), 64 * 1024);
+    }
+
+    #[test]
+    fn fuser_config_enables_multithreading_by_default() {
+        let fuser_cfg = Config::default().fuser_config();
+        assert_eq!(fuser_cfg.n_threads, Some(8));
+        #[cfg(target_os = "linux")]
+        assert!(fuser_cfg.clone_fd);
+    }
+
+    #[test]
+    fn fuser_threads_can_be_configured_and_clamped() {
+        let single = Config {
+            fuser_threads: Some(0),
+            ..Config::default()
+        }
+        .fuser_config();
+        assert_eq!(single.n_threads, Some(1));
+        #[cfg(target_os = "linux")]
+        assert!(!single.clone_fd);
+
+        let custom = Config {
+            fuser_threads: Some(16),
+            ..Config::default()
+        }
+        .fuser_config();
+        assert_eq!(custom.n_threads, Some(16));
+        #[cfg(target_os = "linux")]
+        assert!(custom.clone_fd);
+    }
 }
 
 #[cfg(test)]
