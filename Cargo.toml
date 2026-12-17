@@ -15,7 +15,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 config = "0.15.27"
 ctrlc = "3.5.2"
 failure = "0.1.8"
-fuser = { version = "0.18", features = ["libfuse"] }
+fuser = { version = "0.20", features = ["libfuse"] }
 google-drive3 = "=7.0.0"
 # google-drive3 7.0.0 depends on yup-oauth2 with default features disabled, which
 # leaves out `InstalledFlowAuthenticator::builder`. Depend on it directly to turn
@@ -31,7 +31,7 @@ log = "0.4.34"
 lru_time_cache = "0.11.11"
 maplit = "1.0.2"
 mime-sniffer = "0.1.3"
-pretty_env_logger = "0.5.0"
+pretty_env_logger = "0.6.0"
 serde = "1.0.229"
 serde_derive = "1.0.229"
 serde_json = "1.0.151"
@@ -50,12 +50,6 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 xdg = "3.0.0"
-
-# fuser 0.18.0 cannot mount with macFUSE 5.3+ (https://github.com/cberner/fuser/issues/752).
-# This fork only changes fuser's build script to use libfuse3 on macOS. Remove this
-# section once a fuser release fixes the issue. Note that `cargo publish` ignores it.
-[patch.crates-io]
-fuser = { git = "https://github.com/harababurel/fuser", rev = "3d6a8eccea86b89036e1e021e83ba88540863fc1" }
 
 # The profile that 'dist' will build with
 [profile.dist]

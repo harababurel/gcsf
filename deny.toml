@@ -50,8 +50,4 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = [
-    # Temporary macFUSE 5.3+ build-script patch in [patch.crates-io]
-    # (https://github.com/cberner/fuser/issues/752). Remove once upstream ships.
-    "https://github.com/harababurel/fuser",
-]
+allow-git = []

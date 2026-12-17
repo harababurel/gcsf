@@ -4,9 +4,9 @@ use drive3;
 use failure::{Error, err_msg};
 use fuser::{
     AccessFlags, BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyStatfs, ReplyWrite, ReplyXattr, Request,
-    WriteFlags,
+    Generation, INodeNo, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyStatfs, ReplyWrite, ReplyXattr,
+    Request, WriteFlags,
 };
 use lru_time_cache::LruCache;
 use std;
@@ -78,12 +78,14 @@ pub struct Gcsf {
     state: Arc<Mutex<GcsfState>>,
     read_only: bool,
     shutting_down: Arc<AtomicBool>,
+    destroyed: Arc<AtomicBool>,
 }
 
 /// A handle used by the mount process to stop writes and flush pending data safely.
 pub struct GcsfControl {
     state: Arc<Mutex<GcsfState>>,
     shutting_down: Arc<AtomicBool>,
+    destroyed: Arc<AtomicBool>,
 }
 
 impl GcsfControl {
@@ -91,6 +93,11 @@ impl GcsfControl {
     pub fn begin_shutdown(&self) -> Result<(), Error> {
         self.shutting_down.store(true, Ordering::Release);
         self.flush_pending()
+    }
+
+    /// Returns whether the FUSE session has run `Filesystem::destroy`.
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
     }
 
     /// Flushes all pending file operations to Drive.
@@ -168,6 +175,7 @@ impl Gcsf {
             })),
             read_only: config.read_only(),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            destroyed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -176,6 +184,7 @@ impl Gcsf {
         GcsfControl {
             state: Arc::clone(&self.state),
             shutting_down: Arc::clone(&self.shutting_down),
+            destroyed: Arc::clone(&self.destroyed),
         }
     }
 
@@ -404,12 +413,15 @@ impl Filesystem for Gcsf {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         reject_if_readonly!(self, reply);
         #[cfg(target_os = "linux")]
         let flags_supported = flags.is_empty() || flags == RenameFlags::RENAME_NOREPLACE;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let flags_supported = flags.is_empty() || flags == RenameFlags::RENAME_EXCL;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let flags_supported = flags.is_empty();
         if !flags_supported {
             reply.error(Errno::EINVAL);
@@ -471,6 +483,7 @@ impl Filesystem for Gcsf {
         chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         reject_if_readonly!(self, reply);
@@ -529,12 +542,14 @@ impl Filesystem for Gcsf {
 
     fn create(
         &self,
-        req: &Request,
+        _req: &Request,
         parent: INodeNo,
         name: &OsStr,
         _mode: u32,
         _umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        owner: Owner,
         reply: ReplyCreate,
     ) {
         reject_if_readonly!(self, reply);
@@ -585,8 +600,8 @@ impl Filesystem for Gcsf {
                 crtime: std::time::SystemTime::now(),
                 perm: 0o744,
                 nlink: 0,
-                uid: req.uid(),
-                gid: req.gid(),
+                uid: owner.uid,
+                gid: owner.gid,
                 rdev: 0,
                 flags: 0,
             },
@@ -650,6 +665,7 @@ impl Filesystem for Gcsf {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         reject_if_readonly!(self, reply);
@@ -826,7 +842,17 @@ impl Filesystem for Gcsf {
         }
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
+        struct MarkDestroyed<'a>(&'a AtomicBool);
+        impl Drop for MarkDestroyed<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        // Declared before locking `state` so `state` unlocks first, and `destroyed`
+        // is guaranteed to flip even if `flush_all()` unwinds.
+        let _mark_destroyed = MarkDestroyed(&self.destroyed);
+
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => {
@@ -877,6 +903,12 @@ impl Filesystem for Gcsf {
             /* namelen: */ 1024,
             /* frsize: */ bsize,
         );
+    }
+}
+
+impl Drop for Gcsf {
+    fn drop(&mut self) {
+        self.destroyed.store(true, Ordering::Release);
     }
 }
 

@@ -213,46 +213,17 @@ impl std::error::Error for MountFailure {
     }
 }
 
-/// Path of the macFUSE kernel extension built for the running macOS release, if it exists.
-#[cfg(target_os = "macos")]
-fn macfuse_kext_path() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()?;
-    let version = String::from_utf8(output.stdout).ok()?;
-    let major = version.trim().split('.').next()?;
-    let path = format!(
-        "/Library/Filesystems/macfuse.fs/Contents/Extensions/{}/macfuse.kext",
-        major
-    );
-    Path::new(&path).exists().then_some(path)
-}
-
 #[cfg(target_os = "macos")]
 fn print_mount_troubleshooting() {
-    let kext_path = macfuse_kext_path().unwrap_or_else(|| {
-        String::from(
-            "/Library/Filesystems/macfuse.fs/Contents/Extensions/<macOS major version>/macfuse.kext",
-        )
-    });
-
     eprintln!();
-    eprintln!("On macOS, the error code above often does not reflect the actual cause.");
+    eprintln!("On macOS, GCSF requires macFUSE 5.5.0 or later with its FSKit backend.");
+    eprintln!("Make sure macFUSE's FSKit extension is enabled in System Settings -> General ->");
+    eprintln!("Login Items & Extensions -> File System Extensions, and that the mount point exists");
+    eprintln!("and is not already mounted.");
     eprintln!();
-    eprintln!("If the macFUSE kernel extension is not approved or loaded:");
-    eprintln!("  1. Open System Settings -> Privacy & Security and allow the system software");
-    eprintln!("     from developer \"Benjamin Fleischer\" (macFUSE).");
-    eprintln!("  2. If nothing is shown there, load the extension manually. This prints the");
-    eprintln!("     actual error and usually brings up the approval prompt:");
-    eprintln!("       sudo kmutil load -p {}", kext_path);
-    eprintln!("  3. Restart if prompted, then mount again.");
-    eprintln!();
-    eprintln!("With macFUSE 5.3 or later, GCSF must be built from its GitHub repository, which");
-    eprintln!("includes a fix for https://github.com/cberner/fuser/issues/752. Builds from");
-    eprintln!("crates.io (`cargo install gcsf`) cannot mount until fuser releases a fix.");
-    eprintln!();
-    eprintln!("Also make sure the mount point exists and is not already mounted.");
+    eprintln!("The default mount ACL (`allow_root`) requires macOS 27+. On earlier FSKit-capable");
+    eprintln!("macOS releases, configure `mount_options = [\"allow_other\"]` if you are comfortable");
+    eprintln!("allowing all local users access to the mount.");
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -315,12 +286,12 @@ fn mount_gcsf(config: Config, mountpoint: &str) -> Result<(), Error> {
             })
             .expect("Error setting Ctrl-C handler");
 
-            while running.load(Ordering::SeqCst) && !session.guard.is_finished() {
+            while running.load(Ordering::SeqCst) && !control.is_destroyed() {
                 thread::sleep(time::Duration::from_millis(50));
             }
 
             let initial_flush_error = control.begin_shutdown().err();
-            let session_result = if session.guard.is_finished() {
+            let session_result = if control.is_destroyed() {
                 session.join()
             } else {
                 session.umount_and_join()

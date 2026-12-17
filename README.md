@@ -18,12 +18,12 @@ GCSF requires the stable branch of the Rust programming language, which can be i
 $ rustup update stable
 ```
 
-#### OSX
+#### macOS
 
-On Mac OSX, GCSF requires [osxfuse](https://osxfuse.github.io/) and [pkg-config](http://macappstore.org/pkg-config/):
+On macOS, GCSF requires [macFUSE](https://macfuse.github.io/) 5.5.0 or later with its FSKit backend:
 
 ```bash
-$ brew update; brew install pkg-config; brew tap homebrew/cask; brew install --cask osxfuse
+$ brew install --cask macfuse
 ```
 
 #### Ubuntu / Debian
@@ -217,18 +217,9 @@ This error occurs when `user_allow_other` is not set in `/etc/fuse.conf` or the 
 
 #### macOS: Could not mount to `$mountpoint` (any error code)
 
-The error code reported on macOS often does not reflect the actual cause.
+On macOS, GCSF requires **macFUSE 5.5.0 or later** with its FSKit backend. Make sure macFUSE's FSKit extension is enabled in **System Settings → General → Login Items & Extensions → File System Extensions**, and that the mount point exists and is not already mounted.
 
-With macFUSE 5.3 or later, GCSF must be built from this repository, which includes a fix for [cberner/fuser#752](https://github.com/cberner/fuser/issues/752). Builds from crates.io (`cargo install gcsf`) cannot mount until fuser releases a fix.
-
-If the macFUSE kernel extension has not been approved or loaded:
-
-1. Open System Settings → Privacy & Security and allow the system software from developer "Benjamin Fleischer" (macFUSE).
-2. If nothing is shown there, load the extension manually. This prints the actual error and usually brings up the approval prompt (replace `27` with your macOS major version):
-   ```bash
-   sudo kmutil load -p /Library/Filesystems/macfuse.fs/Contents/Extensions/27/macfuse.kext
-   ```
-3. Restart if prompted, then mount again.
+The default mount ACL (`allow_root`) requires **macOS 27+**. On earlier FSKit-capable macOS releases, add `"allow_other"` to `mount_options` in `gcsf.toml` if you are comfortable allowing all local users access to the mount.
 
 #### `libssl.so.1.0.0`
 

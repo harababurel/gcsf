@@ -4,7 +4,7 @@ members = ["cargo:."]
 # Config for 'dist'
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
-cargo-dist-version = "0.30.3"
+cargo-dist-version = "0.34.0"
 # Allow Dependabot to update GitHub Actions versions in release.yml without
 # tripping cargo-dist's out-of-date workflow check.
 allow-dirty = ["ci"]
@@ -13,8 +13,6 @@ ci = "github"
 # The installers to generate for each app
 installers = []
 # Target platforms to build apps for (Rust target-triple syntax)
-# Note: macOS builds removed because macFUSE requires kernel extension installation
-# which is not possible in GitHub Actions CI
 targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 
 # System dependencies for building
