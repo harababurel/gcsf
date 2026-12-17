@@ -1344,34 +1344,96 @@ test_drive_xattrs() {
     revision=$(read_xattr "$file" user.gcsf.revision || true)
 
     # Verify checksum xattrs are hidden while writes are pending (open fd, before fsync/close)
-    # and reappear with the updated checksum once fsync flushes the file.
+    # and reappear with the updated checksum once fsync flushes the file (before close).
+    #
+    # IMPORTANT: Never spawn a subprocess (like getfattr/xattr) while holding a dirty fd on a
+    # FUSE mount. On Linux, the forked child closes its inherited copy of the fd before execve,
+    # which triggers FUSE_FLUSH and uploads pending_writes before the child even runs.
     if command -v python3 >/dev/null 2>&1; then
         log_info "Checking checksum xattr suppression while writes are pending"
+        printf 'DIRTY!' | dd of="$local_copy" bs=1 seek=500 conv=notrunc 2>/dev/null
+        local expected_dirty_md5
+        expected_dirty_md5=$(hash_md5 "$local_copy")
         local xattr_check_status
         xattr_check_status=$(python3 -c '
-import os, shutil, subprocess, sys
-path = sys.argv[1]
-has_getfattr = shutil.which("getfattr") is not None
-def has_md5():
-    cmd = ["getfattr", "--only-values", "-n", "user.gcsf.md5", path] if has_getfattr else ["xattr", "-p", "user.gcsf.md5", path]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return r.returncode == 0 and len(r.stdout) > 0
-fd = os.open(path, os.O_RDWR)
+import ctypes, errno, os, sys, time
+
+path, expected_md5 = sys.argv[1], sys.argv[2]
+NAME = "user.gcsf.md5"
+ABSENT = {getattr(errno, n) for n in ("ENODATA", "ENOATTR") if hasattr(errno, n)}
+
+if hasattr(os, "getxattr"):  # Linux
+    def raw_getxattr(p, name):
+        return os.getxattr(p, name)
+else:  # macOS: no os.getxattr; call libc directly via CDLL(None) (dlopen(NULL), no fork)
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getxattr.restype = ctypes.c_ssize_t
+    libc.getxattr.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    ]
+    def raw_getxattr(p, name):
+        buf = ctypes.create_string_buffer(4096)
+        n = libc.getxattr(os.fsencode(p), name.encode("utf-8"), buf, len(buf), 0, 0)
+        if n < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return buf.raw[:n]
+
+def get_md5():
+    try:
+        return raw_getxattr(path, NAME).decode("utf-8") or None
+    except OSError as e:
+        if e.errno in ABSENT:
+            return None
+        raise
+
 try:
-    os.pwrite(fd, b"DIRTY!", 500)
-    dirty_hidden = not has_md5()
-    os.fsync(fd)
-finally:
-    os.close(fd)
-print("ok" if dirty_hidden else "still_visible_while_dirty")
-' "$file")
+    before = get_md5()
+    fd = os.open(path, os.O_RDWR)
+    try:
+        # Another process on the host (e.g. an AV/EDR scanner reacting to an earlier write)
+        # can open and close the file, causing a foreign FLUSH. Retry re-dirtying a few times.
+        dirty = None
+        for _ in range(5):
+            os.pwrite(fd, b"DIRTY!", 500)
+            dirty = get_md5()
+            if dirty is None:
+                break
+            time.sleep(0.5)
+
+        os.fsync(fd)
+
+        # Verify fsync itself restored the updated MD5 BEFORE os.close(fd) runs.
+        # Retry with in-process os.listdir in case Drive omitted md5Checksum from upload response.
+        synced = None
+        parent_dir = os.path.dirname(path)
+        for _ in range(6):
+            synced = get_md5()
+            if synced == expected_md5:
+                break
+            time.sleep(2)
+            os.listdir(parent_dir)
+    finally:
+        os.close(fd)
+
+    if before is None:
+        status = "md5_absent_before_write"
+    elif dirty is not None:
+        status = "still_visible_while_dirty"
+    elif synced != expected_md5:
+        status = "fsync_md5_mismatch:%r" % (synced,)
+    else:
+        status = "ok"
+except Exception as e:
+    status = "error:%r" % (e,)
+print(status)
+' "$file" "$expected_dirty_md5")
         if [ "$xattr_check_status" = "ok" ]; then
-            log_pass "user.gcsf.md5 hidden while writes are pending"
+            log_pass "user.gcsf.md5 hidden while writes are pending and restored with updated checksum by fsync"
         else
-            log_fail "Pending-write xattr suppression check failed ($xattr_check_status)"
+            log_fail "Pending-write / fsync xattr check failed ($xattr_check_status)"
         fi
-        printf 'DIRTY!' | dd of="$local_copy" bs=1 seek=500 conv=notrunc 2>/dev/null
-        assert_xattr_equals "$file" user.gcsf.md5 "$(hash_md5 "$local_copy")" "user.gcsf.md5 restored with updated checksum after fsync"
     fi
 
     log_info "Overwriting part of the file"
@@ -1431,6 +1493,8 @@ test_chunked_range_reads() {
     assert_hashes_equal "$actual_cross" "$expected_cross" "Single read straddling 4MiB chunk boundary matches"
 
     # 3. Unflushed pending-write overlay on top of uncached Range chunks (open fd, read before close).
+    # Keep everything between pwrite(wfd) and pread(rfd) in-process (no subprocesses/forks),
+    # otherwise closing an inherited fd in a child triggers FUSE_FLUSH early.
     if command -v python3 >/dev/null 2>&1; then
         log_info "Verifying pending-write overlay on uncached Range chunks before flush"
         local overlay_ok
@@ -1517,27 +1581,76 @@ test_sync_writes_truncate_zero_and_statfs() {
         local sync_file="$test_dir/osync.dat"
         local sync_ref="$LOCAL_TMP_DIR/osync_ref.dat"
         head -c 131072 /dev/urandom > "$sync_ref"
-        if python3 -c '
-import os, sys
-src, dst = sys.argv[1], sys.argv[2]
-with open(src, "rb") as f:
-    payload = f.read()
-flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_SYNC", 0)
-fd = os.open(dst, flags, 0o644)
+        local expected_sync_sha256
+        expected_sync_sha256=$(hash_sha256 "$sync_ref")
+        local osync_status
+        osync_status=$(python3 -c '
+import ctypes, errno, os, sys, time
+
+src, dst, expected_sha256 = sys.argv[1], sys.argv[2], sys.argv[3]
+NAME = "user.gcsf.sha256"
+ABSENT = {getattr(errno, n) for n in ("ENODATA", "ENOATTR") if hasattr(errno, n)}
+
+if hasattr(os, "getxattr"):
+    def raw_getxattr(p, name):
+        return os.getxattr(p, name)
+else:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.getxattr.restype = ctypes.c_ssize_t
+    libc.getxattr.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int,
+    ]
+    def raw_getxattr(p, name):
+        buf = ctypes.create_string_buffer(4096)
+        n = libc.getxattr(os.fsencode(p), name.encode("utf-8"), buf, len(buf), 0, 0)
+        if n < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return buf.raw[:n]
+
+def get_sha256():
+    try:
+        return raw_getxattr(dst, NAME).decode("utf-8") or None
+    except OSError as e:
+        if e.errno in ABSENT:
+            return None
+        raise
+
 try:
-    view = memoryview(payload)
-    written = 0
-    while written < len(payload):
-        written += os.write(fd, view[written:])
-finally:
-    os.close(fd)
-' "$sync_ref" "$sync_file"; then
+    with open(src, "rb") as f:
+        payload = f.read()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_SYNC", 0)
+    fd = os.open(dst, flags, 0o644)
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, view[written:])
+
+        # Verify O_SYNC already persisted to Drive BEFORE os.close(fd) runs.
+        synced = None
+        parent_dir = os.path.dirname(dst)
+        for _ in range(6):
+            synced = get_sha256()
+            if synced == expected_sha256:
+                break
+            time.sleep(2)
+            os.listdir(parent_dir)
+    finally:
+        os.close(fd)
+    status = "ok" if synced == expected_sha256 else "sha256_before_close_mismatch:%r" % (synced,)
+except Exception as e:
+    status = "error:%r" % (e,)
+print(status)
+' "$sync_ref" "$sync_file" "$expected_sync_sha256")
+        if [ "$osync_status" = "ok" ]; then
+            log_pass "O_SYNC write persisted to Drive before close (user.gcsf.sha256)"
             wait_for_sync
             assert_file_size_equals "$sync_file" 131072 "O_SYNC file has exact size"
-            assert_hashes_equal "$(hash_sha256 "$sync_file")" "$(hash_sha256 "$sync_ref")" "O_SYNC file content matches"
-            assert_persisted "$sync_file" "$sync_ref" "O_SYNC file persisted on Drive"
+            assert_hashes_equal "$(hash_sha256 "$sync_file")" "$expected_sync_sha256" "O_SYNC file content matches"
         else
-            log_fail "O_SYNC write failed"
+            log_fail "O_SYNC write / pre-close persistence failed ($osync_status)"
         fi
     fi
 
