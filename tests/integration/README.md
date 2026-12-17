@@ -42,7 +42,7 @@ fusermount -u ~/gcsf_test_mount
 
 ## What Gets Tested
 
-The test suite includes **16 test categories** covering all typical filesystem operations:
+The test suite includes **17 test categories** covering all typical filesystem operations:
 
 1. **File Creation** - touch, echo, printf, heredoc
 2. **File Writing** - overwrite, append, multiple writes
@@ -60,6 +60,7 @@ The test suite includes **16 test categories** covering all typical filesystem o
 14. **Nested Directories** - same filename in nested paths behaves correctly
 15. **Large File Sequential Read** - a cached 64MiB file reads back intact and fast, including after a partial overwrite
 16. **Drive Metadata Extended Attributes** - `user.gcsf.*` checksums match the uploaded content and follow overwrites; id, MIME type, owner, web link and revision are well-formed (requires `getfattr` from the `attr` package on Linux)
+17. **Chunked HTTP Range Reads (>64MiB Uncached File)** - uploads a 66MiB file (above the default 64MiB whole-file cache threshold), verifies tail and 4MiB chunk-boundary Range reads, then shrinks to 65MiB and extends back to 66MiB via `truncate` to verify remote size tracking and uncached Range reads
 
 ## Expected Output
 

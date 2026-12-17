@@ -67,7 +67,7 @@ if [ "$ACCEPT_RISK" = false ]; then
     echo "  • Create files and directories in your mounted Google Drive"
     echo "  • Write, modify, and delete test data"
     echo "  • Move files between directories"
-    echo "  • Create files up to 64MB in size"
+    echo "  • Create files up to 66MB in size"
     echo ""
     echo -e "${CYAN}Mount point:${NC} $MOUNT_POINT"
     echo -e "${CYAN}Test directory:${NC} $MOUNT_POINT/gcsf_integration_test_*"
@@ -1076,6 +1076,100 @@ test_drive_xattrs() {
 }
 
 #############################################################################
+# TEST 17: Chunked HTTP Range Reads on an Uncached (>64MiB) File
+#############################################################################
+truncate_file() {
+    local path="$1"
+    local size="$2"
+    if command -v truncate >/dev/null 2>&1; then
+        truncate -s "$size" "$path"
+    else
+        python3 -c 'import os, sys; os.truncate(sys.argv[1], int(sys.argv[2]))' "$path" "$size"
+    fi
+}
+
+test_chunked_range_reads() {
+    log_test "17" "Chunked HTTP Range reads on an uncached (>64MiB) file"
+
+    local test_dir="$TEST_DIR/test17"
+    mkdir -p "$test_dir"
+    local file="$test_dir/range_66m.dat"
+
+    # Larger than the default 64MiB read_cache_max_bytes so flush_inner does not
+    # pin the uploaded file in the whole-file cache; reads must hit HTTP Range.
+    local initial_bytes=$((66 * 1024 * 1024))
+    local shrunk_bytes=$((65 * 1024 * 1024))
+
+    local local_copy
+    local_copy=$(mktemp)
+    head -c "$initial_bytes" /dev/urandom > "$local_copy"
+
+    log_info "Uploading 66MiB random file (exceeds 64MiB whole-file cache threshold)"
+    cp "$local_copy" "$file"
+    wait_for_sync
+
+    # 1. Read only the last 64KiB at the end of the 66MiB file.
+    log_info "Reading tail 64KiB via HTTP Range"
+    local expected_tail actual_tail
+    expected_tail=$(tail -c 65536 "$local_copy" | sha256sum | cut -d' ' -f1)
+    actual_tail=$(tail -c 65536 "$file" | sha256sum | cut -d' ' -f1)
+    if [ "$actual_tail" = "$expected_tail" ]; then
+        log_pass "Tail 64KiB of uncached 66MiB file matches via Range read"
+    else
+        log_fail "Tail 64KiB of uncached 66MiB file did not match"
+    fi
+
+    # 2. Read 8KiB straddling the default 4MiB chunk boundary (chunks 0 and 1).
+    log_info "Reading 8KiB across the 4MiB chunk boundary"
+    local expected_cross actual_cross
+    expected_cross=$(dd if="$local_copy" bs=4096 skip=1023 count=2 2>/dev/null | sha256sum | cut -d' ' -f1)
+    actual_cross=$(dd if="$file" bs=4096 skip=1023 count=2 2>/dev/null | sha256sum | cut -d' ' -f1)
+    if [ "$actual_cross" = "$expected_cross" ]; then
+        log_pass "Read straddling 4MiB chunk boundary matches"
+    else
+        log_fail "Read straddling 4MiB chunk boundary did not match"
+    fi
+
+    # 3. Shrink 66MiB -> 65MiB (still >64MiB, so still uncached) and verify new size & tail.
+    log_info "Shrinking file to 65MiB and verifying Range read at new EOF"
+    truncate_file "$local_copy" "$shrunk_bytes"
+    truncate_file "$file" "$shrunk_bytes"
+    wait_for_sync
+
+    local actual_size
+    actual_size=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null)
+    if [ "$actual_size" = "$shrunk_bytes" ]; then
+        log_pass "Shrunk 65MiB file reports exact size"
+    else
+        log_fail "Shrunk file size mismatch (expected $shrunk_bytes, got $actual_size)"
+    fi
+
+    expected_tail=$(tail -c 65536 "$local_copy" | sha256sum | cut -d' ' -f1)
+    actual_tail=$(tail -c 65536 "$file" | sha256sum | cut -d' ' -f1)
+    if [ "$actual_tail" = "$expected_tail" ]; then
+        log_pass "Tail 64KiB after truncate shrink matches via Range read"
+    else
+        log_fail "Tail 64KiB after truncate shrink did not match"
+    fi
+
+    # 4. Extend 65MiB -> 66MiB and verify extended tail reads as zeros (remote size updated).
+    log_info "Extending file back to 66MiB and verifying extended tail reads as zeros"
+    truncate_file "$local_copy" "$initial_bytes"
+    truncate_file "$file" "$initial_bytes"
+    wait_for_sync
+
+    expected_tail=$(tail -c 65536 "$local_copy" | sha256sum | cut -d' ' -f1)
+    actual_tail=$(tail -c 65536 "$file" | sha256sum | cut -d' ' -f1)
+    if [ "$actual_tail" = "$expected_tail" ]; then
+        log_pass "Extended tail 64KiB after truncate grow reads back as zeros"
+    else
+        log_fail "Extended tail 64KiB after truncate grow did not match"
+    fi
+
+    rm -f "$local_copy"
+}
+
+#############################################################################
 # Main Execution
 #############################################################################
 main() {
@@ -1107,6 +1201,7 @@ main() {
     test_nested_same_names || true
     test_large_file_sequential_read || true
     test_drive_xattrs || true
+    test_chunked_range_reads || true
 
     # Print summary
     echo ""
