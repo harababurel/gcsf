@@ -77,6 +77,7 @@ struct FlushFailure {
 enum UpdateFileError {
     BeforeUpload(Error),
     Drive(Box<drive3::Error>),
+    TimedOut(Error),
 }
 
 lazy_static! {
@@ -263,7 +264,7 @@ impl DriveFacade {
     {
         let timeout = self.network_timeout;
         self.runtime
-            .block_on(tokio::time::timeout(timeout, fut))
+            .block_on(async move { tokio::time::timeout(timeout, fut).await })
             .map_err(|_| err_msg(format!("{} timed out after {:?}", label, timeout)))
     }
 
@@ -279,7 +280,54 @@ impl DriveFacade {
             .ok_or_else(|| err_msg("Drive client is unavailable"))
     }
 
-    /// Creates a Drive authenticator.
+    fn build_https_connector(
+        config: &Config,
+    ) -> Result<HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, Error> {
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(config.network_timeout()));
+        http.set_keepalive(Some(Duration::from_secs(30)));
+        http.set_keepalive_interval(Some(Duration::from_secs(10)));
+        http.set_keepalive_retries(Some(3));
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        http.set_tcp_user_timeout(Some(config.network_timeout()));
+
+        Ok(hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()?
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http))
+    }
+
+    fn build_http_client<B>(
+        config: &Config,
+    ) -> Result<
+        hyper_util::client::legacy::Client<
+            HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+            B,
+        >,
+        Error,
+    >
+    where
+        B: hyper::body::Body + Send,
+        B::Data: Send,
+    {
+        let connector = Self::build_https_connector(config)?;
+
+        Ok(
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .timer(hyper_util::rt::TokioTimer::new())
+                .pool_timer(hyper_util::rt::TokioTimer::new())
+                .pool_idle_timeout(Duration::from_secs(90))
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .http2_keep_alive_timeout(Duration::from_secs(20))
+                .http2_keep_alive_while_idle(true)
+                .build(connector),
+        )
+    }
+
+    /// Creates a Drive authenticator using the same timeout and keepalive settings as Drive API calls.
     fn create_drive_auth(
         config: &Config,
         runtime: &Runtime,
@@ -295,11 +343,18 @@ impl DriveFacade {
             .installed
             .ok_or_else(|| err_msg("ConsoleApplicationSecret.installed is None"))?;
 
+        let auth_client = oauth2::HyperClientBuilder::with_timeout(
+            oauth2::HyperClientBuilder::build_hyper_client(
+                oauth2::CustomHyperClientBuilder::from(Self::build_http_client(config)?),
+            )?,
+            config.network_timeout(),
+        );
         let auth = runtime.block_on(
-            oauth2::InstalledFlowAuthenticator::builder(
+            oauth2::InstalledFlowAuthenticator::with_client(
                 secret,
                 // Always use HTTPPortRedirect - the OOB/Interactive flow is deprecated by Google
                 oauth2::InstalledFlowReturnMethod::HTTPPortRedirect(config.auth_port()),
+                auth_client,
             )
             .persist_tokens_to_disk(config.token_file())
             .build(),
@@ -307,30 +362,23 @@ impl DriveFacade {
         Ok(auth)
     }
 
-    /// Creates a drive hub with connect timeout and TCP keepalive enabled so stalled connections
-    /// fail promptly instead of hanging indefinitely.
+    /// Creates a drive hub with connect timeout, TCP keepalive, and HTTP/2 keepalive enabled so
+    /// stalled or half-open connections fail promptly instead of hanging indefinitely.
     fn create_drive(config: &Config, runtime: &Runtime) -> Result<DriveHub, Error> {
         let auth = Self::create_drive_auth(config, runtime)?;
+        let client = Self::build_http_client(config)?;
 
-        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(config.network_timeout()));
-        http.set_keepalive(Some(Duration::from_secs(30)));
-        http.set_keepalive_interval(Some(Duration::from_secs(10)));
-        http.set_keepalive_retries(Some(3));
+        Ok(google_drive3::DriveHub::new(client, auth))
+    }
 
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()?
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http);
-
-        Ok(google_drive3::DriveHub::new(
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build(connector),
-            auth,
-        ))
+    /// Acquires an OAuth token without enforcing `network_timeout`, so interactive browser login
+    /// (account selection, 2FA, consent) is not aborted prematurely.
+    pub fn authenticate(&self) -> Result<(), Error> {
+        let scopes = [drive3::api::Scope::Full.as_ref()];
+        self.runtime
+            .block_on(self.hub()?.auth.get_token(&scopes))
+            .map(|_| ())
+            .map_err(|e| err_msg(format!("Drive authentication failed: {}", e)))
     }
 
     /// Will still detect a file even if it is in Trash.
@@ -1077,6 +1125,10 @@ impl DriveFacade {
                     outcome_indeterminate: Self::upload_outcome_is_indeterminate(&error),
                     error: err_msg(format!("{:#?}", error)),
                 },
+                UpdateFileError::TimedOut(error) => FlushFailure {
+                    error,
+                    outcome_indeterminate: true,
+                },
             })?;
         self.pending_writes.remove(id);
         self.cache.insert(id.to_string(), file_data);
@@ -1152,17 +1204,35 @@ impl DriveFacade {
             ..Default::default()
         };
 
-        let request = self
-            .hub()
-            .map_err(UpdateFileError::BeforeUpload)?
-            .files()
-            .update(file, &id)
-            .param("fields", &format!("id,{}", ContentMetadata::DRIVE_FIELDS))
-            .add_scope(drive3::api::Scope::Full);
+        let hub = self.hub().map_err(UpdateFileError::BeforeUpload)?;
         let result = if data.is_empty() {
-            self.runtime
-                .block_on(request.upload(DummyFile::new(data), mime_guess.parse().unwrap()))
+            let request = hub
+                .files()
+                .update(file, &id)
+                .param("fields", &format!("id,{}", ContentMetadata::DRIVE_FIELDS))
+                .add_scope(drive3::api::Scope::Full);
+            self.block_on_with_timeout(
+                "Drive files.update(empty upload)",
+                request.upload(DummyFile::new(data), mime_guess.parse().unwrap()),
+            )
+            .map_err(UpdateFileError::TimedOut)?
         } else {
+            // Ensure a valid token before starting the untimed resumable upload so a failed
+            // token refresh cannot fall back to waiting indefinitely for an OAuth browser flow.
+            let scopes = [drive3::api::Scope::Full.as_ref()];
+            self.block_on_with_timeout("Drive auth token refresh", hub.auth.get_token(&scopes))
+                .map_err(UpdateFileError::BeforeUpload)?
+                .map_err(|error| {
+                    UpdateFileError::BeforeUpload(err_msg(format!(
+                        "Drive authentication failed: {}",
+                        error
+                    )))
+                })?;
+            let request = hub
+                .files()
+                .update(file, &id)
+                .param("fields", &format!("id,{}", ContentMetadata::DRIVE_FIELDS))
+                .add_scope(drive3::api::Scope::Full);
             self.runtime.block_on(
                 request.upload_resumable(DummyFile::new(data), mime_guess.parse().unwrap()),
             )
@@ -1620,5 +1690,55 @@ mod tests {
             Duration::from_millis(50),
         ));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn authenticate_is_not_bounded_by_network_timeout() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        #[derive(Clone)]
+        struct SlowToken(Duration);
+
+        impl drive3::common::GetToken for SlowToken {
+            fn get_token<'a>(
+                &'a self,
+                _scopes: &'a [&str],
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                Option<String>,
+                                Box<dyn std::error::Error + Send + Sync>,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let delay = self.0;
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(Some("test-token".to_string()))
+                })
+            }
+        }
+
+        let mut facade = DriveFacade::new_for_testing();
+        facade.network_timeout = Duration::from_millis(20);
+        let client = DriveFacade::build_http_client(&super::Config::default()).unwrap();
+        facade.hub = Some(google_drive3::DriveHub::new(
+            client,
+            SlowToken(Duration::from_millis(60)),
+        ));
+
+        assert!(facade.authenticate().is_ok());
+        assert!(
+            facade
+                .block_on_with_timeout("slow call", async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                })
+                .is_err()
+        );
     }
 }

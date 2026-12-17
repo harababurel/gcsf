@@ -353,8 +353,10 @@ fn login(config: &mut Config) -> Result<(), Error> {
     }
 
     // Create a DriveFacade which will store the authentication token in the desired file.
-    // And make an arbitrary request in order to trigger the authentication process.
+    // Acquire the OAuth token without `network_timeout` first so interactive browser login
+    // is not aborted, then make a lightweight request to verify Drive access.
     let mut df = DriveFacade::new(config);
+    df.authenticate()?;
     let _result = df.root_id()?;
 
     Ok(())
