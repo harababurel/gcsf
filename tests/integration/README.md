@@ -22,7 +22,7 @@ Comprehensive end-to-end tests that validate all common filesystem operations on
    sync_interval = 5
    ```
 
-   Note: `rename_identical_files = true` is required for tests 12-14 to pass correctly.
+   Note: Keep `read_cache_max_bytes` at or below the default `64 MiB` so Test 17's 66 MiB file bypasses the whole-file cache and exercises HTTP `Range` reads. (`rename_identical_files = true` is optional for this suite.)
 
 ## Running the Tests
 
@@ -42,25 +42,26 @@ fusermount -u ~/gcsf_test_mount
 
 ## What Gets Tested
 
-The test suite includes **17 test categories** covering all typical filesystem operations:
+The test suite includes **18 test categories** covering all typical filesystem operations:
 
-1. **File Creation** - touch, echo, printf, heredoc
-2. **File Writing** - overwrite, append, multiple writes
+1. **File Creation** - touch (exact 0-byte size & empty read), echo, printf, heredoc
+2. **File Writing** - overwrite, shorter overwrite, append, multiple appends, Drive persistence check
 3. **File Reading** - cat, head, tail, wc, grep
-4. **File Moving & Renaming** - mv within/across directories
-5. **File Deletion** - single files, wildcards, selective deletion
-6. **Directory Operations** - mkdir, nested dirs, rmdir, rm -rf
-7. **Large Files** - 1MB and 10MB file handling
+4. **File & Directory Moving / Renaming** - mv within/across directories, non-empty directory move, `EEXIST` collision refusal
+5. **File Deletion & Virtual Trash** - single files, Trash move + permanent delete (when `skip_trash = false`), wildcards, selective deletion
+6. **Directory Operations & Error Guards** - mkdir, nested dirs, `ENOTEMPTY` on non-empty rmdir, `EISDIR` on rm dir, rmdir, rm -rf
+7. **Large Files** - 1MiB and 10MiB random data, exact byte sizes, head verification, copy checksum & Drive persistence
 8. **Special Characters** - spaces, dots, parentheses in filenames
-9. **Content Integrity** - ASCII, Unicode, binary data preservation
-10. **Concurrent Operations** - parallel file creation
+9. **Content Integrity** - exact byte comparison for ASCII, Unicode, and binary (`\x00`/`\xFF`) data + Drive persistence
+10. **Concurrent Operations** - parallel file creation with writer exit-code checks and exact byte verification
 11. **Copy Operations** - cp, cp -r for files and directories
-12. **Duplicate Handling - Same Directory** - unique files don't get suffixes
+12. **Unique File Naming** - unique files don't get `.1` suffixes
 13. **Same Filename, Different Directories** - files in different dirs don't get suffixes
 14. **Nested Directories** - same filename in nested paths behaves correctly
-15. **Large File Sequential Read** - a cached 64MiB file reads back intact and fast, including after a partial overwrite
-16. **Drive Metadata Extended Attributes** - `user.gcsf.*` checksums match the uploaded content and follow overwrites; id, MIME type, owner, web link and revision are well-formed (requires `getfattr` from the `attr` package on Linux)
-17. **Chunked HTTP Range Reads (>64MiB Uncached File)** - uploads a 66MiB file (above the default 64MiB whole-file cache threshold), verifies tail and 4MiB chunk-boundary Range reads, then shrinks to 65MiB and extends back to 66MiB via `truncate` to verify remote size tracking and uncached Range reads
+15. **Large File Sequential Read** - a cached 64MiB file reads back intact and fast, including after a partial overwrite persisted to Drive
+16. **Drive Metadata Extended Attributes** - `user.gcsf.*` checksums, `listxattr`, pending-write checksum suppression + `fsync` restoration, and directory xattrs (requires `getfattr` on Linux or `xattr` on macOS)
+17. **Chunked HTTP Range Reads (>64MiB Uncached File)** - uploads a 66MiB file (verifying Drive persistence), tests tail read, single-syscall 4MiB chunk-boundary `pread()`, unflushed pending-write overlay across Range chunks, full 17-chunk read + LRU chunk eviction/re-fetch, truncate shrink (`66MiB -> 65MiB`), and truncate extend (`65MiB -> 66MiB`) straddling the old EOF
+18. **O_SYNC Writes, Truncate-to-Zero, Sparse Writes, and `statfs`** - `O_SYNC` write persistence, `truncate -s 0` + rewrite, sparse write past EOF, and `df` (`statfs`)
 
 ## Expected Output
 
@@ -84,8 +85,8 @@ The test suite includes **17 test categories** covering all typical filesystem o
 ================================================
   Test Summary
 ================================================
-Tests run:    16
-Tests passed: 60
+Tests run:    18
+Tests passed: 130+
 Tests failed: 0
 Pass rate:    100%
 
@@ -134,3 +135,4 @@ rm -rf ~/gcsf_test_mount/gcsf_ops_test_*
 - All tests continue even if some fail
 - Total runtime: typically <10 minutes depending on network speed
 - The `--accept-risk` flag is required as tests modify your Google Drive
+- With default `skip_trash = false`, cleanup moves deleted test files (~200 MiB across Tests 15 and 17) into Google Drive Trash; empty Trash periodically if testing repeatedly
