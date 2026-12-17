@@ -16,7 +16,6 @@ config = "0.15.27"
 ctrlc = "3.5.2"
 failure = "0.1.8"
 fuser = { version = "0.18", features = ["libfuse"] }
-futures = {version =  "0.3.34", features = ["executor"]}
 google-drive3 = "=7.0.0"
 # google-drive3 7.0.0 depends on yup-oauth2 with default features disabled, which
 # leaves out `InstalledFlowAuthenticator::builder`. Depend on it directly to turn

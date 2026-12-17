@@ -436,6 +436,9 @@ fn main() {
     // reqwest is built with `rustls-no-provider`, which avoids pulling in
     // aws-lc-rs (and its cmake build dependency). The process-wide crypto
     // provider must therefore be installed before any TLS client is built.
+    // TODO: consider switching from `ring` to `aws-lc-rs` for post-quantum
+    // algorithm support (`rustls` 0.23.49 deprecated the `ring` provider).
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Could not install rustls crypto provider.");
