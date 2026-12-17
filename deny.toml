@@ -1,0 +1,57 @@
+# cargo-deny: run in CI on every push and pull request.
+# Run `cargo deny --locked check` locally (`cargo install cargo-deny --locked`).
+#
+# Any exception added here needs a comment explaining why.
+
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerable or yanked crates fail the check. Unmaintained crates fail only when
+# gcsf depends on them directly; deep transitive advisories are tracked via
+# GitHub Dependabot alerts.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # gcsf still uses `failure 0.1.8` (no safe upgrade exists; migration to
+    # `anyhow` is tracked separately). gcsf never manually implements
+    # `__private_get_type_id__`, so the soundness advisory does not apply.
+    { id = "RUSTSEC-2019-0036", reason = "gcsf does not override __private_get_type_id__; pending failure -> anyhow migration" },
+    { id = "RUSTSEC-2020-0036", reason = "failure crate is deprecated; pending failure -> anyhow migration" },
+]
+
+[licenses]
+# gcsf is MIT-licensed and published to crates.io, so only MIT-compatible
+# permissive licenses are allowed here (no copyleft licenses).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+# Transitive dependencies (google-drive3, reqwest, config) pull multiple
+# versions of common crates that gcsf cannot unify directly.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+    # Temporary macFUSE 5.3+ build-script patch in [patch.crates-io]
+    # (https://github.com/cberner/fuser/issues/752). Remove once upstream ships.
+    "https://github.com/harababurel/fuser",
+]

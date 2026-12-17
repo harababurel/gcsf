@@ -1,0 +1,54 @@
+# Weekly grouped dependency PRs for crates and GitHub Actions. CI (including
+# `cargo deny --locked check`) runs on each PR; nothing merges automatically.
+# Security fixes arrive separately via GitHub's Dependabot security updates
+# (grouped under `security` so multi-crate advisories land in one PR).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Only Cargo.lock moves, within existing Cargo.toml ranges: breaking major
+    # and 0.x minor bumps (and exact pins like google-drive3 = "=7.0.0") are
+    # handled intentionally by hand.
+    versioning-strategy: lockfile-only
+    # Wait a few days before proposing newly published releases so quickly
+    # yanked or compromised crates never reach a PR.
+    cooldown:
+      default-days: 3
+    allow:
+      - dependency-type: all
+    ignore:
+      # Patched to a commit in harababurel/fuser for macFUSE 5.3+ compatibility
+      # ([patch.crates-io]); scoped to version updates so security advisories
+      # still surface.
+      - dependency-name: fuser
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      crates:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 3
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      actions:
+        patterns:
+          - "*"
