@@ -1,3 +1,4 @@
+use super::drive_facade::ReadOutcome;
 use super::{ContentMetadata, DriveAttributes, File, FileId};
 use crate::DriveFacade;
 use crate::drive3;
@@ -409,10 +410,12 @@ impl FileManager {
             .id
             .clone()
             .ok_or_else(|| err_msg("Drive created a file without an id"))?;
+        let is_regular = file.attr.kind == FileType::RegularFile;
         file.set_drive_id(drive_id.clone());
         if let Some(drive_file) = file.drive_file.as_mut() {
             drive_file.owners = created.owners;
             drive_file.web_view_link = created.web_view_link;
+            drive_file.size = created.size.or_else(|| is_regular.then_some(0));
         }
         if let Err(local_error) = self.add_file_locally(file, parent) {
             return match self.df.delete_permanently(&drive_id) {
@@ -461,6 +464,64 @@ impl FileManager {
         }
     }
 
+    fn refresh_remote_file_size(&mut self, id: &FileId, drive_id: &str, new_size: u64) {
+        self.set_drive_file_size(id, new_size);
+        if !self.df.has_pending_writes(drive_id)
+            && let Some(file) = self.get_mut_file(id)
+        {
+            file.attr.size = new_size;
+            file.attr.blocks = new_size.div_ceil(512);
+        }
+    }
+
+    /// Reads bytes `[offset, offset + size)` of a file. If Drive reports that the remote file's
+    /// size changed since our last listing, updates the cached remote size and retries once so
+    /// readers recover without waiting for a directory-triggered change sync.
+    pub(crate) fn read(&mut self, id: &FileId, offset: usize, size: usize) -> Option<&[u8]> {
+        let remote_size = self.drive_file_size(id);
+        let (drive_id, mime) = {
+            let file = self.get_file(id)?;
+            let mime = file
+                .drive_file
+                .as_ref()
+                .and_then(|file| file.mime_type.as_ref())
+                .cloned();
+            let drive_id = file.drive_id()?;
+            (drive_id, mime)
+        };
+
+        let observed_size = match self.df.read_with_size_checked(
+            &drive_id,
+            mime.clone(),
+            remote_size,
+            offset,
+            size,
+        ) {
+            ReadOutcome::Data => return Some(self.df.last_read_buffer()),
+            ReadOutcome::Error => return None,
+            ReadOutcome::StaleSize { observed_size } => observed_size,
+        };
+
+        let refreshed_size = match observed_size {
+            Some(new_size) => Some(new_size),
+            None => self.df.fetch_remote_file_size(&drive_id).ok().flatten(),
+        }?;
+
+        if Some(refreshed_size) == remote_size {
+            return None;
+        }
+
+        self.refresh_remote_file_size(id, &drive_id, refreshed_size);
+
+        match self
+            .df
+            .read_with_size_checked(&drive_id, mime, Some(refreshed_size), offset, size)
+        {
+            ReadOutcome::Data => Some(self.df.last_read_buffer()),
+            ReadOutcome::StaleSize { .. } | ReadOutcome::Error => None,
+        }
+    }
+
     /// Change entries carry a file's current metadata, which is at least as recent as anything this
     /// instance uploaded before the changes were listed. The listed content metadata therefore
     /// replaces what was recorded from uploads. Both are updated together so that a sync aborted
@@ -483,16 +544,19 @@ impl FileManager {
         let file = self
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive id of {:?}", id)))?;
-        self.df.flush(&file)?;
-        if let Some(size) = self.get_file(id).map(|f| f.attr.size) {
-            self.set_drive_file_size(id, size);
+        if let Some(uploaded_size) = self.df.flush_and_report_size(&file)? {
+            self.set_drive_file_size(id, uploaded_size);
         }
         Ok(())
     }
 
     /// Flushes all staged file content to Drive.
     pub fn flush_all(&mut self) -> Result<(), Error> {
-        self.df.flush_all()
+        let (flushed_sizes, result) = self.df.flush_all_and_report_sizes();
+        for (drive_id, uploaded_size) in flushed_sizes {
+            self.set_drive_file_size(&FileId::DriveId(drive_id), uploaded_size);
+        }
+        result
     }
 
     /// Adds a file to the local file tree. Does not communicate with Drive.
@@ -689,7 +753,9 @@ impl FileManager {
             .map(|parent_node| *parent_node.data());
 
         if also_on_drive {
-            self.df.flush(&drive_id)?;
+            if let Some(uploaded_size) = self.df.flush_and_report_size(&drive_id)? {
+                self.set_drive_file_size(&FileId::DriveId(drive_id.clone()), uploaded_size);
+            }
             self.df.move_to_trash(drive_id.clone())?;
         }
 
@@ -796,7 +862,13 @@ impl FileManager {
         let drive_id = self
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive id of {:?}", id)))?;
-        self.df.write_and_flush(drive_id, offset, data)
+        if let Some(uploaded_size) = self
+            .df
+            .write_and_flush_and_report_size(drive_id, offset, data)?
+        {
+            self.set_drive_file_size(id, uploaded_size);
+        }
+        Ok(())
     }
 
     /// Changes a file's length and persists it before returning.
@@ -804,7 +876,10 @@ impl FileManager {
         let drive_id = self
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive id of {:?}", id)))?;
-        self.df.truncate_and_flush(drive_id, size)
+        if let Some(uploaded_size) = self.df.truncate_and_flush_and_report_size(drive_id, size)? {
+            self.set_drive_file_size(id, uploaded_size);
+        }
+        Ok(())
     }
 
     /// Renames a file and moves it into the virtual Trash directory.
@@ -820,7 +895,9 @@ impl FileManager {
             .get_drive_id(id)
             .ok_or_else(|| err_msg(format!("Cannot find drive_id of {:?}", id)))?;
 
-        self.df.flush(&drive_id)?;
+        if let Some(uploaded_size) = self.df.flush_and_report_size(&drive_id)? {
+            self.set_drive_file_size(&FileId::DriveId(drive_id.clone()), uploaded_size);
+        }
         self.df.move_to_trash_with_name(&drive_id, &new_name)?;
         self.tree.move_node(&node_id, ToParent(&trash_id))?;
 
@@ -1159,5 +1236,112 @@ mod tests {
             attributes.web_link,
             Some("https://example.com/f-id".to_string())
         );
+    }
+
+    #[test]
+    fn noop_flush_does_not_overwrite_unsized_drive_file_size() {
+        let mut manager = FileManager::new_for_testing(false);
+        let mut f = file("doc", 10, "doc-id", FileType::RegularFile);
+        f.attr.size = 10 * 1024 * 1024;
+        if let Some(drive_file) = f.drive_file.as_mut() {
+            drive_file.size = None;
+        }
+        manager.add_test_file(f, ROOT_INODE).unwrap();
+
+        manager.flush(&FileId::Inode(10)).unwrap();
+        assert_eq!(manager.drive_file_size(&FileId::Inode(10)), None);
+    }
+
+    #[test]
+    fn read_recovers_automatically_when_remote_file_grows_or_shrinks() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        let remote_content = Arc::new(Mutex::new((0u8..80).collect::<Vec<u8>>()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_content = Arc::clone(&remote_content);
+
+        // Expect 5 requests:
+        // 1) Read on grown file (local 64, remote 80) -> 206 bytes 0-15/80 (triggers refresh)
+        // 2) Retry with refreshed size 80 -> 206 bytes 0-15/80 (succeeds)
+        // 3) Read past shrunk EOF (local 80, remote 20) -> 416 bytes */20 (triggers refresh -> EOF)
+        // 4-5) Read inside shrunk file [0..32) with refreshed size 20 -> chunks 0 and 1 (0-15, 16-19)
+        let handle = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let range_line = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap();
+                let range_spec = range_line.split("bytes=").nth(1).unwrap().trim();
+                let mut parts = range_spec.split('-');
+                let start: usize = parts.next().unwrap().parse().unwrap();
+                let end_incl: usize = parts.next().unwrap().parse().unwrap();
+
+                let content = server_content.lock().unwrap().clone();
+                if start >= content.len() {
+                    let resp = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        content.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let actual_end = end_incl.min(content.len() - 1);
+                    let slice = &content[start..=actual_end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        start,
+                        actual_end,
+                        content.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.write_all(slice).unwrap();
+                }
+            }
+        });
+
+        let mut manager = FileManager::new_for_testing(false);
+        manager.df = super::DriveFacade::new_for_testing_with_local_server(
+            format!("http://{}", addr),
+            16,
+            64,
+            Duration::from_secs(5),
+        );
+        let mut f = file("changing", 10, "changing-id", FileType::RegularFile);
+        f.attr.size = 64;
+        if let Some(drive_file) = f.drive_file.as_mut() {
+            drive_file.size = Some(64);
+        }
+        manager.add_test_file(f, ROOT_INODE).unwrap();
+
+        // Remote grew from 64 -> 80: read should refresh size to 80 and succeed immediately.
+        let got = manager.read(&FileId::Inode(10), 0, 8).unwrap().to_vec();
+        assert_eq!(got, (0u8..8).collect::<Vec<u8>>());
+        assert_eq!(manager.drive_file_size(&FileId::Inode(10)), Some(80));
+        assert_eq!(manager.get_file(&FileId::Inode(10)).unwrap().attr.size, 80);
+
+        // Remote shrinks from 80 -> 20: reading at offset 32 gets 416 bytes */20, refreshes to 20,
+        // and returns clean EOF (empty slice) instead of EIO or NUL bytes.
+        *remote_content.lock().unwrap() = (100u8..120).collect();
+        let eof = manager.read(&FileId::Inode(10), 32, 8).unwrap().to_vec();
+        assert!(eof.is_empty());
+        assert_eq!(manager.drive_file_size(&FileId::Inode(10)), Some(20));
+        assert_eq!(manager.get_file(&FileId::Inode(10)).unwrap().attr.size, 20);
+
+        // Reading [0..32) now returns the exact 20 bytes without zero padding.
+        let full = manager.read(&FileId::Inode(10), 0, 32).unwrap().to_vec();
+        assert_eq!(full, (100u8..120).collect::<Vec<u8>>());
+
+        handle.join().unwrap();
     }
 }

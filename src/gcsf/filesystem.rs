@@ -299,27 +299,16 @@ impl Filesystem for Gcsf {
         };
         let mut state = lock_state!(self, reply);
         let id = FileId::Inode(ino.0);
-        let remote_size = state.manager.drive_file_size(&id);
         let Some(file) = state.manager.get_file(&id) else {
             reply.error(Errno::ENOENT);
             return;
         };
-
-        let mime = file
-            .drive_file
-            .as_ref()
-            .and_then(|file| file.mime_type.as_ref())
-            .cloned();
-        let Some(drive_id) = file.drive_id() else {
+        if file.drive_id().is_none() {
             reply.error(Errno::EIO);
             return;
-        };
+        }
 
-        match state
-            .manager
-            .df
-            .read_with_size(&drive_id, mime, remote_size, offset, size as usize)
-        {
+        match state.manager.read(&id, offset, size as usize) {
             Some(data) => reply.data(data),
             // Returning an empty buffer here would be indistinguishable from a
             // genuinely empty file, silently hiding the failure from the caller.
@@ -605,7 +594,6 @@ impl Filesystem for Gcsf {
             drive_file: Some(drive3::api::File {
                 name: Some(filename),
                 mime_type: None,
-                size: Some(0),
                 parents: Some(vec![parent_drive_id]),
                 ..Default::default()
             }),

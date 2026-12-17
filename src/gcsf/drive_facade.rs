@@ -60,11 +60,9 @@ pub struct DriveFacade {
     /// files cached on flush or in tests.
     cache: LruCache<DriveId, Vec<u8>>,
 
-    /// Fixed-size chunk LRU cache keyed by `(drive_id, chunk_index)` for HTTP Range reads.
-    chunk_cache: LruCache<(DriveId, u64), Arc<Vec<u8>>>,
-
-    /// Tracks which chunk indices are currently cached per file so invalidation is fast.
-    cached_chunk_indices: HashMap<DriveId, HashSet<u64>>,
+    /// Fixed-size chunk LRU cache keyed by `(drive_id, generation, chunk_index)` for HTTP Range
+    /// reads. Embedding the generation makes invalidation O(1) without leaking evicted indices.
+    chunk_cache: LruCache<(DriveId, u64, u64), Arc<Vec<u8>>>,
 
     /// Monotonic version per Drive ID, incremented whenever cached content is invalidated.
     file_generations: HashMap<DriveId, u64>,
@@ -100,6 +98,25 @@ enum UpdateFileError {
     TimedOut(Error),
 }
 
+#[derive(Debug)]
+enum RangeDownloadError {
+    /// Drive indicated the remote file's size changed compared to our cached metadata.
+    StaleSize {
+        error: Error,
+        observed_size: Option<u64>,
+    },
+    /// Drive reported the file no longer exists (`404 Not Found`).
+    NotFound(Error),
+    /// Transient transport, timeout, or protocol error.
+    Transport(Error),
+}
+
+pub(crate) enum ReadOutcome {
+    Data,
+    StaleSize { observed_size: Option<u64> },
+    Error,
+}
+
 lazy_static! {
     static ref MIME_TYPES: HashMap<&'static str, &'static str> = hashmap! {
         "application/vnd.google-apps.document" => "application/vnd.oasis.opendocument.text",
@@ -133,7 +150,7 @@ lazy_static! {
 lazy_static! {
     /// The metadata requested for files created by GCSF.
     static ref CREATED_FILE_FIELDS: String = format!(
-        "{},{}",
+        "size,{},{}",
         DriveAttributes::DRIVE_FIELDS,
         ContentMetadata::DRIVE_FIELDS
     );
@@ -200,6 +217,183 @@ where
     Ok(out)
 }
 
+/// Collects a hyper response body while enforcing an idle timeout and an upper byte limit.
+async fn collect_body_with_idle_timeout_bounded<B>(
+    mut body: B,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, Error>
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::with_capacity(cmp::min(max_bytes, 64 * 1024));
+    loop {
+        let next = tokio::time::timeout(idle_timeout, body.frame())
+            .await
+            .map_err(|_| {
+                err_msg(format!(
+                    "Timed out after {:?} waiting for Drive response body data",
+                    idle_timeout
+                ))
+            })?;
+        match next {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    if out.len().saturating_add(data.len()) > max_bytes {
+                        return Err(err_msg(format!(
+                            "Drive response body exceeded expected {} bytes",
+                            max_bytes
+                        )));
+                    }
+                    out.extend_from_slice(data);
+                }
+            }
+            Some(Err(e)) => {
+                return Err(err_msg(format!(
+                    "Error reading Drive response body: {}",
+                    e
+                )));
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Collects up to `max_bytes` from an error response body for diagnostic logging.
+async fn collect_error_preview_with_idle_timeout<B>(
+    mut body: B,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> String
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::with_capacity(max_bytes);
+    while out.len() < max_bytes {
+        let Ok(next) = tokio::time::timeout(idle_timeout, body.frame()).await else {
+            break;
+        };
+        match next {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let take = cmp::min(max_bytes - out.len(), data.len());
+                    out.extend_from_slice(&data[..take]);
+                }
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Streams a `200 OK` response body and extracts only `[start, end_inclusive]` without buffering
+/// the entire entity in memory.
+async fn collect_range_from_200_body<B>(
+    mut body: B,
+    start: u64,
+    end_inclusive: u64,
+    expected_len: usize,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, RangeDownloadError>
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let end_exclusive = end_inclusive
+        .checked_add(1)
+        .ok_or_else(|| RangeDownloadError::Transport(err_msg("Range end overflow")))?;
+    let mut out = Vec::with_capacity(expected_len);
+    let mut offset: u64 = 0;
+
+    while offset < end_exclusive {
+        let next = tokio::time::timeout(idle_timeout, body.frame())
+            .await
+            .map_err(|_| {
+                RangeDownloadError::Transport(err_msg(format!(
+                    "Timed out after {:?} waiting for Drive response body data",
+                    idle_timeout
+                )))
+            })?;
+        match next {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let frame_len = data.len() as u64;
+                    let frame_end = offset.saturating_add(frame_len);
+                    if frame_end > start && offset < end_exclusive {
+                        let copy_from = start.saturating_sub(offset) as usize;
+                        let copy_to = (cmp::min(frame_end, end_exclusive) - offset) as usize;
+                        out.extend_from_slice(&data[copy_from..copy_to]);
+                    }
+                    offset = frame_end;
+                }
+            }
+            Some(Err(e)) => {
+                return Err(RangeDownloadError::Transport(err_msg(format!(
+                    "Error reading Drive response body: {}",
+                    e
+                ))));
+            }
+            None => break,
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(RangeDownloadError::StaleSize {
+            error: err_msg(format!(
+                "Drive 200 OK response ended after {} bytes, expected at least {} bytes for range {}-{}",
+                offset, end_exclusive, start, end_inclusive
+            )),
+            observed_size: Some(offset),
+        });
+    }
+
+    Ok(out)
+}
+
+/// Parses an HTTP `Content-Range` header of the form `bytes <start>-<end>/<total|*>`.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = value.trim();
+    let (unit, rest) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        s => {
+            let total: u64 = s.parse().ok()?;
+            if end >= total {
+                return None;
+            }
+            Some(total)
+        }
+    };
+    Some((start, end, total))
+}
+
+/// Parses an unsatisfied HTTP `Content-Range` header of the form `bytes */<total>`.
+fn parse_unsatisfied_content_range(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    let (unit, rest) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    if range_part.trim() != "*" {
+        return None;
+    }
+    total_part.trim().parse().ok()
+}
+
 /// Collects the `reason` fields Drive reports in an API error body. Returns an
 /// empty vector for transport-level errors, which carry no such body.
 fn error_reasons(error: &drive3::Error) -> Vec<String> {
@@ -264,11 +458,10 @@ impl DriveFacade {
             buff: Vec::new(),
             pending_writes: HashMap::new(),
             cache: LruCache::<String, Vec<u8>>::with_expiry_duration_and_capacity(ttl, max_count),
-            chunk_cache: LruCache::<(DriveId, u64), Arc<Vec<u8>>>::with_expiry_duration_and_capacity(
+            chunk_cache: LruCache::<(DriveId, u64, u64), Arc<Vec<u8>>>::with_expiry_duration_and_capacity(
                 ttl,
                 max_chunks,
             ),
-            cached_chunk_indices: HashMap::new(),
             file_generations: HashMap::new(),
             uploaded_content: HashMap::new(),
             root_id: None,
@@ -298,7 +491,6 @@ impl DriveFacade {
             pending_writes: HashMap::new(),
             cache: LruCache::with_capacity(10),
             chunk_cache: LruCache::with_capacity(max_chunks),
-            cached_chunk_indices: HashMap::new(),
             file_generations: HashMap::new(),
             uploaded_content: HashMap::new(),
             changes_token: None,
@@ -340,7 +532,6 @@ impl DriveFacade {
             pending_writes: HashMap::new(),
             cache: LruCache::with_capacity(10),
             chunk_cache: LruCache::with_capacity(max_chunks),
-            cached_chunk_indices: HashMap::new(),
             file_generations: HashMap::new(),
             uploaded_content: HashMap::new(),
             changes_token: None,
@@ -365,11 +556,6 @@ impl DriveFacade {
     /// Invalidates all cached whole-file and chunk entries for `drive_id` and bumps its generation.
     pub(crate) fn invalidate_file_cache(&mut self, drive_id: DriveIdRef) {
         self.cache.remove(drive_id);
-        if let Some(indices) = self.cached_chunk_indices.remove(drive_id) {
-            for idx in indices {
-                self.chunk_cache.remove(&(drive_id.to_string(), idx));
-            }
-        }
         let generation = self
             .file_generations
             .entry(drive_id.to_string())
@@ -387,31 +573,40 @@ impl DriveFacade {
         chunk_idx: u64,
         generation: u64,
         data: Vec<u8>,
-    ) {
-        if self.file_generation(drive_id) != generation {
-            return;
+    ) -> Arc<Vec<u8>> {
+        let chunk = Arc::new(data);
+        if self.file_generation(drive_id) == generation {
+            self.chunk_cache.insert(
+                (drive_id.to_string(), generation, chunk_idx),
+                Arc::clone(&chunk),
+            );
         }
-        self.chunk_cache
-            .insert((drive_id.to_string(), chunk_idx), Arc::new(data));
-        self.cached_chunk_indices
-            .entry(drive_id.to_string())
-            .or_default()
-            .insert(chunk_idx);
+        chunk
     }
 
     /// Downloads an inclusive byte range `[start, end_inclusive]` of a regular Drive file via
-    /// an HTTP `Range` request, avoiding downloading the entire file.
+    /// an HTTP `Range` request, avoiding downloading the entire file. Validates `Content-Range`
+    /// and received byte length against `expected_total_size` so stale remote metadata is never
+    /// served as zero-filled or misaligned data.
     fn download_range(
         &self,
         drive_id: &str,
         start: u64,
         end_inclusive: u64,
-    ) -> Result<Vec<u8>, Error> {
+        expected_total_size: u64,
+    ) -> Result<Vec<u8>, RangeDownloadError> {
         if end_inclusive < start {
             return Ok(Vec::new());
         }
+        let expected_len = usize::try_from(
+            end_inclusive
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| RangeDownloadError::Transport(err_msg("Invalid range bounds")))?,
+        )
+        .map_err(|_| RangeDownloadError::Transport(err_msg("Range length exceeds usize")))?;
 
-        let hub = self.hub()?;
+        let hub = self.hub().map_err(RangeDownloadError::Transport)?;
         let url = format!(
             "{}/files/{}?alt=media",
             self.range_base_url().trim_end_matches('/'),
@@ -426,8 +621,18 @@ impl DriveFacade {
                 hub.auth.get_token(&[drive3::api::Scope::Full.as_ref()]),
             )
             .await
-            .map_err(|_| err_msg(format!("OAuth token fetch timed out after {:?}", timeout)))?
-            .map_err(|e| err_msg(format!("Could not obtain OAuth token: {}", e)))?;
+            .map_err(|_| {
+                RangeDownloadError::Transport(err_msg(format!(
+                    "OAuth token fetch timed out after {:?}",
+                    timeout
+                )))
+            })?
+            .map_err(|e| {
+                RangeDownloadError::Transport(err_msg(format!(
+                    "Could not obtain OAuth token: {}",
+                    e
+                )))
+            })?;
 
             let mut req_builder = Request::builder()
                 .method("GET")
@@ -442,42 +647,135 @@ impl DriveFacade {
             let empty_body = Empty::<bytes::Bytes>::new()
                 .map_err(|never| match never {})
                 .boxed();
-            let req = req_builder
-                .body(empty_body)
-                .map_err(|e| err_msg(format!("Could not build range request: {}", e)))?;
+            let req = req_builder.body(empty_body).map_err(|e| {
+                RangeDownloadError::Transport(err_msg(format!(
+                    "Could not build range request: {}",
+                    e
+                )))
+            })?;
 
             let response = tokio::time::timeout(timeout, hub.client.request(req))
                 .await
                 .map_err(|_| {
-                    err_msg(format!(
+                    RangeDownloadError::Transport(err_msg(format!(
                         "Drive range request ({}) timed out after {:?}",
                         range_header, timeout
-                    ))
+                    )))
                 })?
-                .map_err(|e| err_msg(format!("Drive range request failed: {}", e)))?;
+                .map_err(|e| {
+                    RangeDownloadError::Transport(err_msg(format!(
+                        "Drive range request failed: {}",
+                        e
+                    )))
+                })?;
 
             let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Err(RangeDownloadError::NotFound(err_msg(format!(
+                    "Drive range request ({}) for {} returned HTTP 404",
+                    range_header, drive_id
+                ))));
+            }
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
-                return Ok(Vec::new());
+                let observed_size = response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_unsatisfied_content_range);
+                return Err(RangeDownloadError::StaleSize {
+                    error: err_msg(format!(
+                        "Drive range request ({}) for {} returned HTTP 416 (observed size: {:?})",
+                        range_header, drive_id, observed_size
+                    )),
+                    observed_size,
+                });
             }
 
-            let body = collect_body_with_idle_timeout(response.into_body(), timeout).await?;
-
             if status == StatusCode::PARTIAL_CONTENT {
+                let (cr_start, cr_end, cr_total) = response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                    .ok_or_else(|| {
+                        RangeDownloadError::Transport(err_msg(format!(
+                            "Drive 206 response for range ({}) missing or invalid Content-Range",
+                            range_header
+                        )))
+                    })?;
+
+                if let Some(total) = cr_total
+                    && total != expected_total_size
+                {
+                    return Err(RangeDownloadError::StaleSize {
+                        error: err_msg(format!(
+                            "Drive file {} size changed remotely (expected {}, got {})",
+                            drive_id, expected_total_size, total
+                        )),
+                        observed_size: Some(total),
+                    });
+                }
+                if cr_start != start || cr_end != end_inclusive {
+                    return Err(RangeDownloadError::StaleSize {
+                        error: err_msg(format!(
+                            "Drive returned Content-Range {}-{}, expected {}-{}",
+                            cr_start, cr_end, start, end_inclusive
+                        )),
+                        observed_size: cr_total,
+                    });
+                }
+
+                let body =
+                    collect_body_with_idle_timeout_bounded(response.into_body(), expected_len, timeout)
+                        .await
+                        .map_err(RangeDownloadError::Transport)?;
+                if body.len() != expected_len {
+                    return Err(RangeDownloadError::Transport(err_msg(format!(
+                        "Drive 206 response for range ({}) returned {} bytes, expected {}",
+                        range_header,
+                        body.len(),
+                        expected_len
+                    ))));
+                }
                 Ok(body)
             } else if status == StatusCode::OK {
-                let start_idx = usize::try_from(start).unwrap_or(usize::MAX);
-                let end_excl =
-                    usize::try_from(end_inclusive.saturating_add(1)).unwrap_or(usize::MAX);
-                let clamped_start = cmp::min(start_idx, body.len());
-                let clamped_end = cmp::min(end_excl, body.len());
-                Ok(body[clamped_start..clamped_end].to_vec())
+                if start > 0 {
+                    warn!(
+                        "Drive ignored Range header ({}) for {} and returned 200 OK",
+                        range_header, drive_id
+                    );
+                }
+                if let Some(cl) = response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    && cl != expected_total_size
+                {
+                    return Err(RangeDownloadError::StaleSize {
+                        error: err_msg(format!(
+                            "Drive 200 OK Content-Length {} does not match expected size {}",
+                            cl, expected_total_size
+                        )),
+                        observed_size: Some(cl),
+                    });
+                }
+                collect_range_from_200_body(
+                    response.into_body(),
+                    start,
+                    end_inclusive,
+                    expected_len,
+                    timeout,
+                )
+                .await
             } else {
-                let preview = String::from_utf8_lossy(&body[..body.len().min(256)]);
-                Err(err_msg(format!(
+                let preview =
+                    collect_error_preview_with_idle_timeout(response.into_body(), 256, timeout)
+                        .await;
+                Err(RangeDownloadError::Transport(err_msg(format!(
                     "Drive range request ({}) failed with HTTP {}: {}",
                     range_header, status, preview
-                )))
+                ))))
             }
         })
     }
@@ -1000,6 +1298,31 @@ impl DriveFacade {
         self.read_with_size(drive_id, mime_type, None, offset, size)
     }
 
+    /// Fetches the current byte size of `id` from Drive metadata (used as a fallback when a
+    /// stale range request did not carry an authoritative size in `Content-Range`).
+    pub(crate) fn fetch_remote_file_size(&self, id: DriveIdRef) -> Result<Option<u64>, Error> {
+        let (_, file) = self
+            .block_on_with_timeout(
+                "Drive files.get(size)",
+                self.hub()?
+                    .files()
+                    .get(id)
+                    .param("fields", "size")
+                    .add_scope(drive3::api::Scope::Full)
+                    .doit(),
+            )?
+            .map_err(|e| err_msg(format!("{:#?}", e)))?;
+        Ok(file.size.and_then(|s| u64::try_from(s).ok()))
+    }
+
+    pub(crate) fn has_pending_writes(&self, id: DriveIdRef) -> bool {
+        self.pending_writes.contains_key(id)
+    }
+
+    pub(crate) fn last_read_buffer(&self) -> &[u8] {
+        &self.buff
+    }
+
     /// Reads bytes `[offset, offset + size)` of a Drive file, using HTTP Range chunk downloads
     /// whenever `remote_size` is known and the file is a regular binary file.
     pub fn read_with_size(
@@ -1010,13 +1333,27 @@ impl DriveFacade {
         offset: usize,
         size: usize,
     ) -> Option<&[u8]> {
+        match self.read_with_size_checked(drive_id, mime_type, remote_size, offset, size) {
+            ReadOutcome::Data => Some(&self.buff),
+            ReadOutcome::StaleSize { .. } | ReadOutcome::Error => None,
+        }
+    }
+
+    pub(crate) fn read_with_size_checked(
+        &mut self,
+        drive_id: DriveIdRef,
+        mime_type: Option<String>,
+        remote_size: Option<u64>,
+        offset: usize,
+        size: usize,
+    ) -> ReadOutcome {
         if let Some(base) = self.cache.get(drive_id) {
             let operations = self
                 .pending_writes
                 .get(drive_id)
                 .map_or(&[][..], Vec::as_slice);
             self.buff = Self::read_window(base, operations, offset, size);
-            return Some(&self.buff);
+            return ReadOutcome::Data;
         }
 
         // Regular binary files with a known Drive size use chunked HTTP Range requests so
@@ -1046,44 +1383,77 @@ impl DriveFacade {
                     offset,
                     size,
                 );
-                return Some(&self.buff);
+                return ReadOutcome::Data;
             }
 
-            let chunk_size = self.read_chunk_size as u64;
+            let chunk_size = self.read_chunk_size.max(1) as u64;
             let first_chunk = (start as u64) / chunk_size;
             let last_chunk = ((base_end - 1) as u64) / chunk_size;
             let generation = self.file_generation(drive_id);
+            let Ok(num_chunks) = usize::try_from(last_chunk - first_chunk + 1) else {
+                return ReadOutcome::Error;
+            };
+            let mut chunks: Vec<Arc<Vec<u8>>> = Vec::with_capacity(num_chunks);
 
             for chunk_idx in first_chunk..=last_chunk {
-                if self
-                    .chunk_cache
-                    .peek(&(drive_id.to_string(), chunk_idx))
-                    .is_none()
-                {
+                let key = (drive_id.to_string(), generation, chunk_idx);
+                let chunk = if let Some(cached) = self.chunk_cache.get(&key) {
+                    Arc::clone(cached)
+                } else {
                     let chunk_start = chunk_idx * chunk_size;
                     let chunk_end_incl =
-                        cmp::min(chunk_start + chunk_size - 1, remote_size_u64 - 1);
-                    match self.download_range(drive_id, chunk_start, chunk_end_incl) {
+                        cmp::min(chunk_start.saturating_add(chunk_size - 1), remote_size_u64 - 1);
+                    match self.download_range(
+                        drive_id,
+                        chunk_start,
+                        chunk_end_incl,
+                        remote_size_u64,
+                    ) {
                         Ok(chunk_data) => {
-                            self.insert_chunk_if_current(
-                                drive_id,
-                                chunk_idx,
-                                generation,
-                                chunk_data,
-                            );
+                            self.insert_chunk_if_current(drive_id, chunk_idx, generation, chunk_data)
                         }
-                        Err(e) => {
+                        Err(RangeDownloadError::StaleSize {
+                            error,
+                            observed_size,
+                        }) => {
+                            warn!("Detected stale remote size during range read: {:?}", error);
+                            self.invalidate_file_cache(drive_id);
+                            return ReadOutcome::StaleSize { observed_size };
+                        }
+                        Err(RangeDownloadError::NotFound(e)) => {
+                            error!("Remote file not found during range read: {:?}", e);
+                            self.invalidate_file_cache(drive_id);
+                            return ReadOutcome::Error;
+                        }
+                        Err(RangeDownloadError::Transport(e)) => {
                             error!("Got range download error: {:?}", e);
-                            return None;
+                            return ReadOutcome::Error;
                         }
                     }
-                }
+                };
+                chunks.push(chunk);
             }
 
             let mut base_slice = Vec::with_capacity(base_end - start);
-            for chunk_idx in first_chunk..=last_chunk {
-                let chunk_start = (chunk_idx * chunk_size) as usize;
-                let chunk = self.chunk_cache.get(&(drive_id.to_string(), chunk_idx))?;
+            for (offset_idx, chunk) in chunks.iter().enumerate() {
+                let chunk_idx = first_chunk + offset_idx as u64;
+                let chunk_start_u64 = chunk_idx * chunk_size;
+                let expected_chunk_len = (cmp::min(
+                    chunk_start_u64.saturating_add(chunk_size),
+                    remote_size_u64,
+                ) - chunk_start_u64) as usize;
+                if chunk.len() != expected_chunk_len {
+                    error!(
+                        "Chunk {} for {} had length {}, expected {}",
+                        chunk_idx,
+                        drive_id,
+                        chunk.len(),
+                        expected_chunk_len
+                    );
+                    self.invalidate_file_cache(drive_id);
+                    return ReadOutcome::Error;
+                }
+                let chunk_start = chunk_start_u64 as usize;
                 let copy_from = start.saturating_sub(chunk_start);
                 let copy_to = cmp::min(base_end - chunk_start, chunk.len());
                 if copy_from < copy_to {
@@ -1103,7 +1473,7 @@ impl DriveFacade {
                 offset,
                 size,
             );
-            return Some(&self.buff);
+            return ReadOutcome::Data;
         }
 
         match self.get_file_content(drive_id, mime_type) {
@@ -1112,17 +1482,19 @@ impl DriveFacade {
             }
             Err(e) => {
                 error!("Got error: {:?}", e);
-                return None;
+                return ReadOutcome::Error;
             }
         }
 
-        let base = self.cache.peek(drive_id)?;
+        let Some(base) = self.cache.peek(drive_id) else {
+            return ReadOutcome::Error;
+        };
         let operations = self
             .pending_writes
             .get(drive_id)
             .map_or(&[][..], Vec::as_slice);
         self.buff = Self::read_window(base, operations, offset, size);
-        Some(&self.buff)
+        ReadOutcome::Data
     }
 
     fn window_bounds(
@@ -1301,13 +1673,23 @@ impl DriveFacade {
         offset: usize,
         data: &[u8],
     ) -> Result<(), Error> {
+        self.write_and_flush_and_report_size(id, offset, data)
+            .map(|_| ())
+    }
+
+    pub(crate) fn write_and_flush_and_report_size(
+        &mut self,
+        id: DriveId,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<Option<u64>, Error> {
         offset
             .checked_add(data.len())
             .ok_or_else(|| err_msg("Write offset overflow"))?;
         let operation_index = self.pending_writes.get(&id).map_or(0, Vec::len);
         self.write(id.clone(), offset, data)?;
         match self.flush_inner(&id) {
-            Ok(()) => Ok(()),
+            Ok(uploaded_size) => Ok(uploaded_size),
             Err(failure) => {
                 if !failure.outcome_indeterminate {
                     self.remove_pending_operation(&id, operation_index);
@@ -1327,10 +1709,19 @@ impl DriveFacade {
 
     /// Truncates a file and persists the new length before returning.
     pub fn truncate_and_flush(&mut self, id: DriveId, size: usize) -> Result<(), Error> {
+        self.truncate_and_flush_and_report_size(id, size)
+            .map(|_| ())
+    }
+
+    pub(crate) fn truncate_and_flush_and_report_size(
+        &mut self,
+        id: DriveId,
+        size: usize,
+    ) -> Result<Option<u64>, Error> {
         let operation_index = self.pending_writes.get(&id).map_or(0, Vec::len);
         self.truncate(id.clone(), size);
         match self.flush_inner(&id) {
-            Ok(()) => Ok(()),
+            Ok(uploaded_size) => Ok(uploaded_size),
             Err(failure) => {
                 if !failure.outcome_indeterminate {
                     self.remove_pending_operation(&id, operation_index);
@@ -1447,13 +1838,17 @@ impl DriveFacade {
 
     /// Applies pending write operations. Similar to flushing a stream.
     pub fn flush(&mut self, id: DriveIdRef) -> Result<(), Error> {
+        self.flush_and_report_size(id).map(|_| ())
+    }
+
+    pub(crate) fn flush_and_report_size(&mut self, id: DriveIdRef) -> Result<Option<u64>, Error> {
         self.flush_inner(id).map_err(|failure| failure.error)
     }
 
-    fn flush_inner(&mut self, id: DriveIdRef) -> Result<(), FlushFailure> {
+    fn flush_inner(&mut self, id: DriveIdRef) -> Result<Option<u64>, FlushFailure> {
         if !self.pending_writes.contains_key(id) {
             debug!("flush({}): no pending writes", id);
-            return Ok(());
+            return Ok(None);
         }
         if let Ok(false) = self.contains(id) {
             return Err(FlushFailure {
@@ -1504,6 +1899,7 @@ impl DriveFacade {
                     outcome_indeterminate: true,
                 },
             })?;
+        let uploaded_len = file_data.len() as u64;
         self.pending_writes.remove(id);
         self.invalidate_file_cache(id);
         if file_data.len() <= self.read_cache_max_bytes {
@@ -1512,7 +1908,7 @@ impl DriveFacade {
         self.uploaded_content
             .insert(id.to_string(), ContentMetadata::of(&uploaded));
 
-        Ok(())
+        Ok(Some(uploaded_len))
     }
 
     fn upload_outcome_is_indeterminate(error: &drive3::Error) -> bool {
@@ -1532,22 +1928,30 @@ impl DriveFacade {
 
     /// Flushes every file with staged content, retaining failed operations for retry.
     pub fn flush_all(&mut self) -> Result<(), Error> {
+        self.flush_all_and_report_sizes().1
+    }
+
+    pub(crate) fn flush_all_and_report_sizes(&mut self) -> (Vec<(DriveId, u64)>, Result<(), Error>) {
         let ids: Vec<DriveId> = self.pending_writes.keys().cloned().collect();
+        let mut flushed_sizes = Vec::new();
         let mut failures = Vec::new();
         for id in ids {
-            if let Err(error) = self.flush(&id) {
-                failures.push(format!("{}: {}", id, error));
+            match self.flush_and_report_size(&id) {
+                Ok(Some(size)) => flushed_sizes.push((id, size)),
+                Ok(None) => {}
+                Err(error) => failures.push(format!("{}: {}", id, error)),
             }
         }
 
-        if failures.is_empty() {
+        let result = if failures.is_empty() {
             Ok(())
         } else {
             Err(err_msg(format!(
                 "Could not flush all pending writes: {}",
                 failures.join("; ")
             )))
-        }
+        };
+        (flushed_sizes, result)
     }
 
     /// Discards cached and staged content after a file has been permanently deleted.
@@ -2240,7 +2644,9 @@ mod tests {
         let gen0 = facade.file_generation("file");
         facade.invalidate_file_cache("file");
         facade.insert_chunk_if_current("file", 0, gen0, b"stale-data".to_vec());
-        assert!(facade.chunk_cache.peek(&("file".to_string(), 0)).is_none());
+        let gen1 = facade.file_generation("file");
+        assert!(facade.chunk_cache.peek(&("file".to_string(), gen0, 0)).is_none());
+        assert!(facade.chunk_cache.peek(&("file".to_string(), gen1, 0)).is_none());
     }
 
     #[test]
@@ -2263,6 +2669,193 @@ mod tests {
             64,
             Duration::from_millis(150),
         );
-        assert!(facade.download_range("stalled", 0, 15).is_err());
+        assert!(facade.download_range("stalled", 0, 15, 64).is_err());
+    }
+
+    #[test]
+    fn cross_chunk_read_succeeds_with_single_chunk_cache() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let full_content: Vec<u8> = (0u8..32).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_content = full_content.clone();
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let range_line = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap();
+                let range_spec = range_line.split("bytes=").nth(1).unwrap().trim();
+                let mut parts = range_spec.split('-');
+                let start: usize = parts.next().unwrap().parse().unwrap();
+                let end_incl: usize = parts.next().unwrap().parse().unwrap();
+                let slice = &server_content[start..=end_incl];
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    slice.len(),
+                    start,
+                    end_incl,
+                    server_content.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(slice).unwrap();
+            }
+        });
+
+        let mut facade = DriveFacade::new_for_testing_with_local_server(
+            format!("http://{}", addr),
+            16,
+            16, // max_chunks == 1
+            Duration::from_secs(5),
+        );
+
+        let data = facade
+            .read_with_size("file", Some("application/octet-stream".to_string()), Some(32), 8, 16)
+            .unwrap()
+            .to_vec();
+        assert_eq!(data, &full_content[8..24]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn range_416_and_short_206_return_error_instead_of_zeros() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = thread::spawn(move || {
+            let responses = [
+                // 1. 416 Range Not Satisfiable (file shrank remotely)
+                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                // 2. 206 with mismatched total size in Content-Range
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\nContent-Range: bytes 0-15/20\r\nConnection: close\r\n\r\n0123456789abcdef"
+                    .to_vec(),
+                // 3. 206 with matching Content-Range but truncated body (12 of 16 bytes)
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 12\r\nContent-Range: bytes 0-15/64\r\nConnection: close\r\n\r\n0123456789ab"
+                    .to_vec(),
+            ];
+            for resp in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                stream.write_all(&resp).unwrap();
+            }
+        });
+
+        let mut facade = DriveFacade::new_for_testing_with_local_server(
+            format!("http://{}", addr),
+            16,
+            64,
+            Duration::from_secs(5),
+        );
+
+        let gen0 = facade.file_generation("f");
+        assert!(facade.read_with_size("f", None, Some(64), 32, 8).is_none());
+        let gen1 = facade.file_generation("f");
+        assert_ne!(gen0, gen1, "416 must invalidate cached chunks");
+
+        assert!(facade.read_with_size("f", None, Some(64), 0, 16).is_none());
+        let gen2 = facade.file_generation("f");
+        assert_ne!(gen1, gen2, "Content-Range total mismatch must invalidate cached chunks");
+
+        assert!(facade.read_with_size("f", None, Some(64), 0, 16).is_none());
+        assert!(
+            facade.chunk_cache.peek(&("f".to_string(), gen2, 0)).is_none(),
+            "short 206 body must not be cached"
+        );
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn range_200_ok_streams_requested_slice_and_rejects_mismatched_size() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let full_content: Vec<u8> = (0u8..40).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_content = full_content.clone();
+
+        let handle = thread::spawn(move || {
+            // 1. 200 OK with matching full content (server ignored Range)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_content.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&server_content).unwrap();
+            }
+            // 2. 200 OK with smaller Content-Length (stale local size)
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                    )
+                    .unwrap();
+            }
+        });
+
+        let mut facade = DriveFacade::new_for_testing_with_local_server(
+            format!("http://{}", addr),
+            16,
+            64,
+            Duration::from_secs(5),
+        );
+
+        let slice = facade
+            .read_with_size("f200", None, Some(40), 20, 8)
+            .unwrap()
+            .to_vec();
+        assert_eq!(slice, &full_content[20..28]);
+
+        // Reading chunk 0 hits the second response (Content-Length 10 != 40) -> None + invalidate.
+        let gen_before = facade.file_generation("f200");
+        assert!(facade.read_with_size("f200", None, Some(40), 0, 8).is_none());
+        assert_ne!(facade.file_generation("f200"), gen_before);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn parse_content_range_validates_format_and_bounds() {
+        assert_eq!(
+            super::parse_content_range("bytes 0-15/64"),
+            Some((0, 15, Some(64)))
+        );
+        assert_eq!(
+            super::parse_content_range("BYTES 16-31/*"),
+            Some((16, 31, None))
+        );
+        assert_eq!(super::parse_content_range("bytes 16-10/64"), None);
+        assert_eq!(super::parse_content_range("bytes 0-64/64"), None);
+        assert_eq!(super::parse_content_range("items 0-15/64"), None);
+        assert_eq!(super::parse_content_range("bytes */64"), None);
+        assert_eq!(super::parse_unsatisfied_content_range("bytes */64"), Some(64));
+        assert_eq!(super::parse_unsatisfied_content_range("BYTES */0"), Some(0));
+        assert_eq!(super::parse_unsatisfied_content_range("bytes 0-15/64"), None);
     }
 }
