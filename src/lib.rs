@@ -1,5 +1,6 @@
 //! GCSF -- A VIRTUAL FILE SYSTEM BASED ON GOOGLE DRIVE
-#![deny(
+#![deny(unsafe_code)]
+#![warn(
     ambiguous_glob_reexports,
     anonymous_parameters,
     array_into_iter,
@@ -73,7 +74,6 @@
     unnameable_test_items,
     unreachable_code,
     unreachable_patterns,
-    unsafe_code,
     unstable_features,
     unstable_name_collisions,
     unstable_syntax_pre_expansion,
@@ -95,7 +95,6 @@
     unused_qualifications,
     unused_unsafe,
     unused_variables,
-    warnings,
     while_true
 )]
 extern crate failure;

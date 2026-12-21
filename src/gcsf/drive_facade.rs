@@ -9,6 +9,7 @@ use hyper::{Request, Response, StatusCode, header};
 use failure::{Error, err_msg};
 use lru_time_cache::LruCache;
 use mime_sniffer::MimeTypeSniffer;
+use rustls::crypto::CryptoProvider;
 use std::cmp;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -24,6 +25,21 @@ type DriveIdRef<'a> = &'a str;
 
 type DriveHub =
     drive3::api::DriveHub<HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>>;
+
+/// Returns the rustls crypto provider used for Drive and OAuth TLS connections.
+///
+/// Prefers the process-wide default (installed by `main()` in the `gcsf` binary),
+/// falling back to `ring` without mutating global state so unit tests and external
+/// library callers work without calling `CryptoProvider::install_default()`.
+fn tls_crypto_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default().cloned().unwrap_or_else(|| {
+        // TODO: consider switching from `ring` to `aws-lc-rs` for post-quantum
+        // algorithm support (`rustls` 0.23.48 deprecated the `ring` provider).
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        Arc::new(provider)
+    })
+}
 
 /// Provides a simple high-level interface for interacting with the Google Drive API.
 pub struct DriveFacade {
@@ -510,7 +526,7 @@ impl DriveFacade {
         http.enforce_http(false);
         http.set_connect_timeout(Some(network_timeout));
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(tls_crypto_provider())
             .unwrap()
             .https_or_http()
             .enable_http1()
@@ -815,7 +831,7 @@ impl DriveFacade {
         http.set_tcp_user_timeout(Some(config.network_timeout()));
 
         Ok(hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()?
+            .with_provider_and_native_roots(tls_crypto_provider())?
             .https_or_http()
             .enable_http1()
             .enable_http2()
